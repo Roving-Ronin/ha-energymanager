@@ -111,11 +111,6 @@
       "new_in_version": "2.0.0",
       "description": "MQTT sensors"
     },
-    "integrations/em_daily_plan_recap.yaml": {
-      "action": "create",
-      "new_in_version": "2.1.0",
-      "description": "Daily Plan Recap"
-    },
     "integrations/em_solar_performance.yaml": {
       "action": "create",
       "new_in_version": "2.1.0",
@@ -298,12 +293,6 @@
     "www/cards/em-flexible-load-scheduler-card.js": {
       "action": "replace",
       "description": "Flexible Load Scheduler",
-      "backup_current": true,
-      "new_in_version": "2.1.0"
-    },
-    "www/cards/em-daily-plan-recap-card.js": {
-      "action": "replace",
-      "description": "Daily Plan Recap Card",
       "backup_current": true,
       "new_in_version": "2.1.0"
     },
