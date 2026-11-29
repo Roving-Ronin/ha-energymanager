@@ -569,8 +569,8 @@
       {% set row = '| ' ~
         (as_timestamp(r.ts) | timestamp_custom('%H:%M', true)) ~ ' | ' ~
         action ~ ' | ' ~
-        ('%.3f' | format(r.inputs.buy_price | float(0))) ~ ' | ' ~
-        ('%.3f' | format(r.inputs.sell_price | float(0))) ~ ' | ' ~
+        ('%.3f' | format(r.inputs.buy_price | float) if r.inputs.buy_price is defined and r.inputs.buy_price is not none and is_number(r.inputs.buy_price) else '—') ~ ' | ' ~
+        ('%.3f' | format(r.inputs.sell_price | float) if r.inputs.sell_price is defined and r.inputs.sell_price is not none and is_number(r.inputs.sell_price) else '—') ~ ' | ' ~
         ('%.2f' | format(load)) ~ ' | ' ~
         ('%.2f' | format(pv)) ~ ' | ' ~
         ('%+.2f' | format(grid)) ~ ' | ' ~
@@ -1493,10 +1493,10 @@
       content: >
         <div style="background-color: var(--primary-color); color:
         white; padding: 10px 16px; border-radius: 4px 4px 0 0;
-        font-weight: bold; font-size: 1.2em;"> <h3>Next 24hr's Energy
+        font-weight: bold; font-size: 1.2em;"> <h3>Energy
         Plan</h3>
 
-        Premium subscribers will receive a 24hr forecast of their
+        Premium subscribers will receive an energy forecast of up to 72 hours for their
         energy use in chart format.
 
 
@@ -1511,197 +1511,292 @@
         down to over night, and by when it will be charged the next
         day. </div>
     'on':
-      type: custom:apexcharts-card
-      header:
-        title: Next 24hr's Energy Plan (forecast only, subject to change)
-        show: true
-      graph_span: 24h
-      span:
-        start: minute
-      now:
-        show: true
-      yaxis:
-      - id: kw
-        min: 0
-        decimals: 1
-        apex_config:
-          title:
-            text: kW
-      - id: soc
-        min: 0
-        max: 100
-        decimals: 0
-        opposite: true
-        apex_config:
-          title:
-            text: SoC %
-      series:
-      - entity: sensor.energy_manager_plan
-        name: PV (kW)
-        yaxis_id: kw
-        type: area
-        stroke_width: 2
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.inputs?.pv_kw ?? 0)]);
-      - entity: sensor.energy_manager_plan
-        name: Load (kW)
-        yaxis_id: kw
-        type: line
-        stroke_width: 2
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.inputs?.load_kw ?? 0)]);
-      - entity: sensor.energy_manager_plan
-        name: Grid import (kW)
-        yaxis_id: kw
-        type: column
-        stroke_width: 0
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.expected?.grid_import_kw ?? 0)]);
-      - entity: sensor.energy_manager_plan
-        name: Grid export (kW)
-        yaxis_id: kw
-        type: column
-        stroke_width: 0
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.expected?.grid_export_kw ?? 0)]);
-      - entity: sensor.energy_manager_plan
-        name: Battery charge (kW)
-        yaxis_id: kw
-        type: column
-        stroke_width: 0
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.expected?.battery_charge_kw ?? 0)]);
-      - entity: sensor.energy_manager_plan
-        name: Battery discharge (kW)
-        yaxis_id: kw
-        type: column
-        stroke_width: 0
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.expected?.battery_discharge_kw ?? 0)]);
-      - entity: sensor.energy_manager_plan
-        name: Forced charge (kW)
-        yaxis_id: kw
-        type: line
-        stroke_width: 2
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.setpoints?.force_charge_kw ?? 0)]);
-      - entity: sensor.energy_manager_plan
-        name: Forced export (kW)
-        yaxis_id: kw
-        type: line
-        stroke_width: 2
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.setpoints?.force_export_kw ?? 0)]);
-      - entity: sensor.energy_manager_plan
-        name: Battery SoC (%)
-        yaxis_id: soc
-        type: line
-        stroke_width: 2
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.expected?.soc_pct_end ?? 0)]);
-      apex_config:
-        chart:
-          height: 320
-        legend:
+      type: custom:em-forecast-tabs
+      title: Energy Plan
+      storage_key: 24-hour-energy-plan
+      card:
+        type: custom:apexcharts-card
+        header:
+          title: Energy Plan
+          show: false
+        graph_span: 24h
+        span:
+          start: minute
+        now:
           show: true
-          formatter: EVAL:function(seriesName, opts) { return seriesName; }
-        tooltip:
-          shared: true
-          intersect: false
-          followCursor: true
-        plotOptions:
-          bar:
-            columnWidth: 95%
-        stroke:
-          width: 2
+        yaxis:
+        - id: kw
+          min: 0
+          decimals: 1
+          apex_config:
+            title:
+              text: kW
+        - id: soc
+          min: 0
+          max: 100
+          decimals: 0
+          opposite: true
+          apex_config:
+            title:
+              text: SoC %
+        series:
+        - entity: sensor.energy_manager_plan
+          name: PV (kW)
+          yaxis_id: kw
+          type: area
+          stroke_width: 2
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.inputs?.pv_kw ?? 0)]);
+        - entity: sensor.energy_manager_plan
+          name: Load (kW)
+          yaxis_id: kw
+          type: line
+          stroke_width: 2
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.inputs?.load_kw ?? 0)]);
+        - entity: sensor.energy_manager_plan
+          name: Grid import (kW)
+          yaxis_id: kw
+          type: column
+          stroke_width: 0
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.expected?.grid_import_kw ?? 0)]);
+        - entity: sensor.energy_manager_plan
+          name: Grid export (kW)
+          yaxis_id: kw
+          type: column
+          stroke_width: 0
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.expected?.grid_export_kw ?? 0)]);
+        - entity: sensor.energy_manager_plan
+          name: Battery charge (kW)
+          yaxis_id: kw
+          type: column
+          stroke_width: 0
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.expected?.battery_charge_kw ?? 0)]);
+        - entity: sensor.energy_manager_plan
+          name: Battery discharge (kW)
+          yaxis_id: kw
+          type: column
+          stroke_width: 0
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.expected?.battery_discharge_kw ?? 0)]);
+        - entity: sensor.energy_manager_plan
+          name: Forced charge (kW)
+          yaxis_id: kw
+          type: line
+          stroke_width: 2
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.setpoints?.force_charge_kw ?? 0)]);
+        - entity: sensor.energy_manager_plan
+          name: Forced export (kW)
+          yaxis_id: kw
+          type: line
+          stroke_width: 2
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.setpoints?.force_export_kw ?? 0)]);
+        - entity: sensor.energy_manager_plan
+          name: Battery SoC (%)
+          yaxis_id: soc
+          type: line
+          stroke_width: 2
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.expected?.soc_pct_end ?? 0)]);
+        apex_config:
+          annotations:
+            xaxis: []
+          chart:
+            height: 320
+          legend:
+            show: true
+            formatter: EVAL:function(seriesName, opts) { return seriesName; }
+          tooltip:
+            shared: true
+            intersect: false
+            followCursor: true
+          plotOptions:
+            bar:
+              columnWidth: 95%
+          stroke:
+            width: 2
   view_layout:
     em_id: 24-hour-energy-plan
     em_width: 12
-    em_name: 24-hour energy plan
+    em_name: Energy Plan
     em_column: 2
     em_order: 6
 - type: custom:state-switch
   entity: input_boolean.em_api_server
   states:
     'on':
-      type: custom:apexcharts-card
-      header:
-        title: Next 24hr's Price & Curtailment Forecast (subject to change)
-        show: true
-      graph_span: 24h
-      span:
-        start: minute
-      now:
-        show: true
-      apex_config:
-        chart:
-          height: 220
-        legend:
+      type: custom:em-forecast-tabs
+      title: Price & Curtailment Forecast
+      storage_key: price-and-curtailment-forecast
+      card:
+        type: custom:apexcharts-card
+        header:
+          title: Price & Curtailment Forecast
+          show: false
+        graph_span: 24h
+        span:
+          start: minute
+        now:
           show: true
-          formatter: EVAL:function(seriesName, opts) { return seriesName; }
-      yaxis:
-      - id: price
-        decimals: 3
         apex_config:
-          title:
-            text: $/kWh
-      - id: curtail
-        opposite: true
-        min: 0
-        max: 100
-        decimals: 0
-        apex_config:
-          title:
-            text: Curtail (%)
-      series:
-      - entity: sensor.energy_manager_plan
-        name: Buy Price ($/kWh)
-        type: area
-        color: red
-        opacity: 0.3
-        yaxis_id: price
-        stroke_width: 2
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.inputs?.buy_price ?? 0)]);
-      - entity: sensor.energy_manager_plan
-        name: Sell Price ($/kWh)
-        type: area
-        color: green
-        opacity: 0.3
-        yaxis_id: price
-        stroke_width: 2
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.inputs?.sell_price ?? 0)]);
-      - entity: sensor.energy_manager_plan
-        name: Curtailment (%)
-        type: column
-        yaxis_id: curtail
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.setpoints?.curtail_pct ?? 0)]);
+          annotations:
+            xaxis: []
+          chart:
+            height: 220
+          legend:
+            show: true
+            showForNullSeries: false
+            formatter: EVAL:function(seriesName, opts) { return seriesName; }
+          tooltip:
+            shared: true
+            intersect: false
+            custom: |
+              EVAL:function({series, seriesIndex, dataPointIndex, w}) {
+                const x = w.globals.seriesX[seriesIndex]?.[dataPointIndex];
+                if (!Number.isFinite(x)) return '';
+                const stamp = new Date(x).toLocaleString('en-AU', {day:'numeric', month:'short', hour:'2-digit', minute:'2-digit', hour12:false});
+                const names = w.globals.seriesNames;
+                const isRrp = names.some((n,i) => n.indexOf('Reference Price') !== -1 && (series[i] || []).some(v => v != null && Number.isFinite(v)));
+                const lines = names.map((name,i) => {
+                  const reference = name.indexOf('Reference Price') !== -1;
+                  const retail = name.indexOf('Buy Price') !== -1 || name.indexOf('Sell Price') !== -1;
+                  if ((reference && !isRrp) || (retail && isRrp)) return '';
+                  const j = (w.globals.seriesX[i] || []).indexOf(x);
+                  const v = j < 0 ? null : series[i]?.[j];
+                  const label = v == null || !Number.isFinite(v) ? '—' : v.toFixed(name.indexOf('Curtailment') !== -1 ? 0 : 3);
+                  return '<div style="display:flex;justify-content:space-between;gap:16px;padding:3px 8px"><span>' + name + '</span><strong>' + label + '</strong></div>';
+                }).join('');
+                return '<div style="padding:5px 8px;font-weight:bold">' + stamp + '</div>' + lines;
+              }
+        yaxis:
+        - id: price
+          decimals: 3
+          apex_config:
+            title:
+              text: $/kWh
+        - id: curtail
+          opposite: true
+          min: 0
+          max: 100
+          decimals: 0
+          apex_config:
+            title:
+              text: Curtail (%)
+        series:
+        - entity: sensor.energy_manager_plan
+          name: Buy Price ($/kWh)
+          type: area
+          color: red
+          opacity: 0.3
+          yaxis_id: price
+          stroke_width: 2
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), value(p.inputs?.buy_price)]);
+        - entity: sensor.energy_manager_plan
+          name: Sell Price ($/kWh)
+          type: area
+          color: green
+          opacity: 0.3
+          yaxis_id: price
+          stroke_width: 2
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), value(p.inputs?.sell_price)]);
+        - entity: sensor.energy_manager_plan
+          name: Reference Price ($/kWh)
+          type: area
+          color: '#8E80C8'
+          opacity: 0.22
+          yaxis_id: price
+          stroke_width: 2
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            const rows = t.filter(p => Number.isFinite(Date.parse(p.ts))).sort((a,b) => Date.parse(a.ts)-Date.parse(b.ts));
+            const intervalEnd = p => {
+              const explicit = Date.parse(p.end_ts);
+              return Number.isFinite(explicit) ? explicit : Date.parse(p.ts) + Number(p.interval_minutes) * 60000;
+            };
+            const result = rows.map(p => [Date.parse(p.ts), value(p.inputs?.rrp_kwh)]);
+            if (rows.length) {
+              const p = rows[rows.length - 1];
+              const until = intervalEnd(p);
+              if (Number.isFinite(until) && until > Date.parse(p.ts)) result.push([until, value(p.inputs?.rrp_kwh)]);
+            }
+            return result;
+        - entity: sensor.energy_manager_plan
+          name: Curtailment (%)
+          type: column
+          yaxis_id: curtail
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.setpoints?.curtail_pct ?? 0)]);
   view_layout:
     em_id: price-and-curtailment-forecast
     em_width: 12
@@ -1712,88 +1807,109 @@
   entity: binary_sensor.ocpp_active
   states:
     'on':
-      type: custom:apexcharts-card
-      header:
-        title: Next 24hr's EV Charging Forecast (subject to change)
-        show: true
-      graph_span: 24h
-      span:
-        start: minute
-      now:
-        show: true
-      apex_config:
-        chart:
-          height: 220
-        legend:
+      type: custom:em-forecast-tabs
+      title: EV Charging Forecast
+      storage_key: ev-charging-forecast
+      card:
+        type: custom:apexcharts-card
+        header:
+          title: EV Charging Forecast
+          show: false
+        graph_span: 24h
+        span:
+          start: minute
+        now:
           show: true
-          formatter: EVAL:function(seriesName, opts) { return seriesName; }
-      yaxis:
-      - id: power
-        min: 0
-        decimals: 1
         apex_config:
-          title:
-            text: Power (kW)
-      - id: battery
-        decimals: 0
-        opposite: true
-        apex_config:
-          title:
-            text: '%'
-      series:
-      - entity: sensor.energy_manager_plan
-        name: Solar Charge
-        type: area
-        color: yellow
-        opacity: 0.3
-        yaxis_id: power
-        stroke_width: 2
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.ev?.solar_kw ?? 0)]);
-      - entity: sensor.energy_manager_plan
-        name: Grid Charge
-        type: area
-        color: red
-        opacity: 0.1
-        yaxis_id: power
-        stroke_width: 2
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.ev?.grid_kw ?? 0)]);
-      - entity: sensor.energy_manager_plan
-        name: Battery Charge
-        type: line
-        color: blue
-        yaxis_id: power
-        stroke_width: 2
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.ev?.battery_kw ?? 0)]);
-      - entity: sensor.energy_manager_plan
-        name: Total Charge
-        type: line
-        color: green
-        opacity: 0.1
-        yaxis_id: power
-        stroke_width: 2
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.ev?.charge_kw ?? 0)]);
-      - entity: sensor.energy_manager_plan
-        name: EV SOC
-        type: line
-        color: purple
-        yaxis_id: battery
-        stroke_width: 2
-        data_generator: >
-          const t = entity.attributes.energy_plan?.timeline || [];
-          return t.map(p => [new Date(p.ts).getTime(),
-          Number(p.ev?.ev_soc ?? 0)]);
+          annotations:
+            xaxis: []
+          chart:
+            height: 220
+          legend:
+            show: true
+            formatter: EVAL:function(seriesName, opts) { return seriesName; }
+        yaxis:
+        - id: power
+          min: 0
+          decimals: 1
+          apex_config:
+            title:
+              text: Power (kW)
+        - id: battery
+          decimals: 0
+          opposite: true
+          apex_config:
+            title:
+              text: '%'
+        series:
+        - entity: sensor.energy_manager_plan
+          name: Solar Charge
+          type: area
+          color: yellow
+          opacity: 0.3
+          yaxis_id: power
+          stroke_width: 2
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.ev?.solar_kw ?? 0)]);
+        - entity: sensor.energy_manager_plan
+          name: Grid Charge
+          type: area
+          color: red
+          opacity: 0.1
+          yaxis_id: power
+          stroke_width: 2
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.ev?.grid_kw ?? 0)]);
+        - entity: sensor.energy_manager_plan
+          name: Battery Charge
+          type: line
+          color: blue
+          yaxis_id: power
+          stroke_width: 2
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.ev?.battery_kw ?? 0)]);
+        - entity: sensor.energy_manager_plan
+          name: Total Charge
+          type: line
+          color: green
+          opacity: 0.1
+          yaxis_id: power
+          stroke_width: 2
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.ev?.charge_kw ?? 0)]);
+        - entity: sensor.energy_manager_plan
+          name: EV SOC
+          type: line
+          color: purple
+          yaxis_id: battery
+          stroke_width: 2
+          extend_to: false
+          data_generator: |
+            let plan = entity.attributes.energy_plan;
+            if (typeof plan === 'string') { try { plan = JSON.parse(plan); } catch (e) { return []; } }
+            const t = Array.isArray(plan?.timeline) ? plan.timeline : [];
+            const value = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+            return t.filter(p => Number.isFinite(Date.parse(p.ts))).map(p => [Date.parse(p.ts), Number(p.ev?.ev_soc ?? 0)]);
   view_layout:
     em_id: ev-charging-forecast
     em_width: 12
