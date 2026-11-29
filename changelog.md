@@ -10,6 +10,10 @@
   * Profiles have been replaced with tabs
   * Up to eight tabs can be created for different views
   * Individual Home Assistant users get their own PV Dashboard tabs
+* Energy Plan update
+  * 24h/48h/72h energy plan
+  * 24h/48h/72h price & curtailment forecast (wholesale up to 24hr only)
+  * 24h/48h/72h EV charging forecast
 * Power Boost enhancement
 * New dashboard cards, hidden by default
   * Energy Consumption
