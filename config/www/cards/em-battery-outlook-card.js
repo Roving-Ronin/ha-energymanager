@@ -63,7 +63,15 @@ function readTimeline(timeline, now) {
     first.start = now;
   }
 
-  return continuous;
+  const cutoff = now + 24 * 60 * minute;
+  const outlook = continuous.filter((row) => row.start < cutoff);
+  const last = outlook.at(-1);
+  if (last && last.end > cutoff) {
+    const fraction = (cutoff - last.start) / (last.end - last.start);
+    last.endSoc = last.startSoc + (last.endSoc - last.startSoc) * fraction;
+    last.end = cutoff;
+  }
+  return outlook;
 }
 
 function getOvernight(rows) {
