@@ -1,7 +1,5 @@
 # ⚡ Energy Manager
 
-> **⚠️ Important:** Do not use files directly from this repository unless instructed to do so. Using files that are not yet ready for release may break your existing Energy Manager configuration.
-
 ### Smarter Solar. Smarter Batteries. Lower Electricity Bills.
 
 **Energy Manager** is an Australian-developed energy optimisation system that helps you get more value from your solar panels, home battery, electric vehicle and electricity plan.
