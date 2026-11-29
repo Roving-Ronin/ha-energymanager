@@ -30,9 +30,14 @@ The following new cards are available to be enabled on the PV Dashboard (hidden 
 * Battery Outlook - gives a quick summary of your battery charge, expected overnight low, and how energy you are expecting to import from the grid until solar generation can provide (if your battery is scheduled to meet the minimum SOC set)
 * System Limits - shows if there are constraints on your system, for example, curtailment is active or your battery is full
 * Solar Headroom - allows you to quickly add a load's details (kw, run time) and it will provide you with the suggested best time to run that load
-* Daily Plan Recap - provides a summary of today's plan and how you're tracking
 * Solar Performance - displays a history of your solcast forecast vs your actual generation, to help you confirm whether your Solcast estimates are accurate or not, allowing you to go and fine-tune your settings if required
 * BOM Rain Radar - near live BOM weather radar
+
+## Energy Plan update
+
+* Energy Plan now spans up to 72hrs
+* Price & Curtailment forecast now spans up to 72hrs (wholesale remains up to 24hrs due to pricing limitations)
+* EV Charging plan now spans up to 72hrs
 
 ## Power Boost
 
