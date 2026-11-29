@@ -845,6 +845,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
               <div id="history-actions">
                 <button id="clear-completed" type="button" hidden>Clear completed runs</button>
                 <button id="clear-cancelled" type="button" hidden>Clear cancelled runs</button>
+                <button id="clear-skipped" type="button" hidden>Clear skipped runs</button>
               </div>
             </div>
             <ul id="history-list"></ul>
@@ -904,13 +905,13 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
             <strong>Update favourite</strong> to save permanent changes. <strong>Duplicate</strong> creates a draft for a new favourite.
             A completed run can be loaded again using <strong>Use again</strong>.</p>
           <p>Under <strong>Load schedules</strong>, use <strong>Edit</strong> or <strong>Edit today</strong> to preview changes
-            before saving. <strong>Clear completed runs</strong> removes finished entries from <strong>Recent load runs</strong>.</p>
+            before saving. Use <strong>Cancel run</strong> to end a running load. If no end automation is configured, stop the appliance manually. <strong>Clear completed runs</strong> removes finished entries from <strong>Recent load runs</strong>. <strong>Clear skipped runs</strong> removes skipped runs that can no longer be restored.</p>
         </details>
       </ha-card>`;
     this._get("add").addEventListener("click", () => this._addLoad());
     this._get("approve").addEventListener("click", () => this._approve());
     this._get("cancel-edit").addEventListener("click", () => this._endEdit());
-    for (const status of ["cancelled", "completed"]) {
+    for (const status of ["cancelled", "completed", "skipped"]) {
       this._get("clear-" + status).addEventListener("click", event => this._clearHistory(event.currentTarget, status));
     }
   }
@@ -1777,6 +1778,8 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       !jobs.some(job => job.status === "cancelled");
     this._get("clear-completed").hidden = !admin || !this._backend?.supports_clear_completed ||
       !jobs.some(job => job.status === "completed");
+    this._get("clear-skipped").hidden = !admin || !this._backend?.supports_clear_skipped ||
+      !jobs.some(job => job.status === "skipped" && !(job.unskip_until > Date.now() / 1000));
     const repeatList = this._get("repeat-list");
     repeatList.replaceChildren();
     for (const entry of repeats) {
@@ -1847,14 +1850,23 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
         note.textContent = [note.textContent, "Indicative forecast — re-evaluated before starting."].filter(Boolean).join(" ");
       }
       summary.append(title, time, note);
-      if (job.source_warning && job.status !== "cancelled") {
+      if (job.source_warning && !["cancelled", "skipped"].includes(job.status) && !job.cancel_requested) {
         const warning = document.createElement("div");
         warning.className = "must-run-warning";
         warning.textContent = "⚠ " + job.source_warning;
         summary.append(warning);
       }
+      if (job.status === "cancelled" && job.cancel_requested && !job.stop_automation) {
+        note.className = "must-run-warning";
+      }
       item.append(summary);
-      if (admin && ["scheduled", "delayed", "stop_failed"].includes(job.status)) {
+      if (admin && job.status === "running" && this._backend?.supports_cancel_running && !job.cancel_requested) {
+        const actions = document.createElement("div");
+        actions.className = "run-actions";
+        actions.append(this._runButton("Cancel run", "cancel", job, job.stop_automation ?
+          "Cancellation requested." : "Run cancelled. Stop the load manually."));
+        item.append(actions);
+      } else if (admin && ["scheduled", "delayed", "stop_failed"].includes(job.status)) {
         const action = job.status === "stop_failed" ? "retry_stop" : "cancel";
         const label = action === "retry_stop" ? "Retry stop" : job.repeat_id ? "Skip today" : "Cancel";
         const message = action === "retry_stop" ? "Stop requested." : job.repeat_id ? "Today's run skipped." : "Run cancelled.";
