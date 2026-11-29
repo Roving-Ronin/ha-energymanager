@@ -776,11 +776,6 @@
     "new_in_version": "2.1.0"
     }, 
     {
-    "url": "/local/cards/em-daily-plan-recap-card.js",
-    "action": "module",
-    "new_in_version": "2.1.0"
-    },
-    {
     "url": "/local/cards/em-solar-performance-card.js",
     "action": "module",
     "new_in_version": "2.1.0"
