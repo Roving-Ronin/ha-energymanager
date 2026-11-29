@@ -18,7 +18,7 @@ function nonnegative(value) {
   return parsed !== null && parsed >= 0 ? parsed : null;
 }
 
-function extractIntervals(timeline, earliest) {
+function extractIntervals(timeline, earliest, extendedStart = NaN) {
   if (!Array.isArray(timeline)) return [];
   const intervals = [];
 
@@ -33,7 +33,8 @@ function extractIntervals(timeline, earliest) {
     const expected = row.expected;
     const solar = nonnegative(inputs?.pv_kw);
     const house = nonnegative(inputs?.load_kw);
-    const ev = nonnegative(inputs?.ev_charge_kw ?? row.ev?.charge_kw);
+    const ev = inputs?.ev_charge_kw === undefined && row.ev?.charge_kw === undefined ? 0 :
+      nonnegative(inputs?.ev_charge_kw ?? row.ev?.charge_kw);
     const totalLoad = nonnegative(inputs?.total_load_kw) ??
       (house !== null && ev !== null ? house + ev : null);
     const charge = nonnegative(expected?.battery_charge_kw);
@@ -62,6 +63,7 @@ function extractIntervals(timeline, earliest) {
       discharge <= forecastRoundingKw ? Math.min(charge, Math.max(0, solar - totalLoad - headroom)) : 0;
     intervals.push({
       start, end, headroom, flexibleSolarCharge, charge, discharge, gridImport, gridExport, startSoc, endSoc,
+      indicative: row.drivers?.includes("extended_forecast") || start >= extendedStart,
       evBattery: nonnegative(inputs?.ev_battery_kw ?? row.ev?.battery_kw) ?? 0,
       importLimit: nonnegative(controls?.import_limit_kw),
       chargeTarget: nonnegative(constraints?.max_soc_pct),
@@ -291,6 +293,10 @@ function possibleStarts(intervals, job, latest, placements = []) {
   const earliest = Math.max(intervals[0].from, job.earliest ?? -Infinity);
   const starts = new Set();
   if (!placements.length) {
+    for (const [opening, closing] of job.searchWindows ?? []) {
+      starts.add(Math.max(earliest, opening));
+      starts.add(Math.min(latest, closing - job.duration));
+    }
     starts.add(earliest);
     starts.add(latest);
     for (const { from, end } of intervals) {
@@ -304,7 +310,12 @@ function possibleStarts(intervals, job, latest, placements = []) {
     starts.add(start - job.duration);
     starts.add(end - job.duration);
   }
-  return [...starts].filter(start => start >= earliest && start <= latest);
+  return [...starts].filter(start => start >= earliest && start <= latest &&
+    (!job.searchWindows || job.searchWindows.some(([opening, closing]) => opening <= start && start + job.duration <= closing)));
+}
+
+function searchDayRank(job) {
+  return Math.max(0, (job.searchWindows ?? []).findIndex(([opening, closing]) => opening <= job.start && job.end <= closing));
 }
 
 function compareSchedules(a, b) {
@@ -315,6 +326,9 @@ function compareSchedules(a, b) {
       (a.overrideKwh ?? 0) - (b.overrideKwh ?? 0)]) {
     if (Math.abs(difference) > energyTolerance) return difference;
   }
+  const dayDifference = a.jobs.reduce((sum, job) => sum + searchDayRank(job), 0) -
+    b.jobs.reduce((sum, job) => sum + searchDayRank(job), 0);
+  if (dayDifference) return dayDifference;
   if ((a.totalCost === null) !== (b.totalCost === null)) return a.totalCost === null ? 1 : -1;
   for (const difference of [
     (a.totalCost ?? 0) - (b.totalCost ?? 0), a.grid - b.grid,
@@ -495,6 +509,25 @@ function windowMinutes(before, finish) {
   return end - start + (end < start ? 1440 : 0);
 }
 
+function futureSearchWindows(rule, timeZone, now, duration, horizon) {
+  const before = rule.not_before || "00:00";
+  const overnight = clockMinutes(rule.finish_by) < clockMinutes(before);
+  const today = localDateTime(now, timeZone).slice(0, 10);
+  const windows = [];
+  let firstDay = null;
+  for (let offset = overnight ? -1 : 0; offset <= 4; offset++) {
+    const day = shiftDate(today, offset);
+    const opening = parseDeadline(before, timeZone, now, day, true);
+    const closing = parseDeadline(rule.finish_by, timeZone, now, shiftDate(day, overnight ? 1 : 0), true);
+    if (opening === null || closing === null || closing - Math.max(now, opening) < duration) continue;
+    if (firstDay === null) firstDay = offset;
+    if (rule.days !== null && offset - firstDay >= rule.days) break;
+    if (opening >= horizon) break;
+    if (Math.min(closing, horizon) - Math.max(now, opening) >= duration) windows.push([opening, closing]);
+  }
+  return windows;
+}
+
 function operatingWindow(before, finish, timeZone, now, duration, finishDate = null) {
   const startMinutes = clockMinutes(before);
   const endMinutes = finish ? clockMinutes(finish) : 0;
@@ -506,7 +539,7 @@ function operatingWindow(before, finish, timeZone, now, duration, finishDate = n
   for (const day of dates) {
     const earliest = parseDeadline(before, timeZone, now, day, true);
     const deadline = parseDeadline(finish || "00:00", timeZone, now, shiftDate(day, overnight ? 1 : 0), true);
-    if (earliest !== null && deadline !== null && deadline - Math.max(now, earliest) >= duration && deadline - now <= 48 * hour) {
+    if (earliest !== null && deadline !== null && deadline - Math.max(now, earliest) >= duration && deadline - now <= 72 * hour) {
       return { earliest, deadline };
     }
   }
@@ -852,7 +885,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
             <li><strong>${policies.defer}</strong> skips a Fixed load if the forecast cannot cover it at the scheduled time.
               A Flexible load looks for a suitable time before the deadline and skips the run if no time fits.</li>
             <li><strong>Keep looking on future days</strong> is for Flexible, once-off loads. The scheduler uses the same
-              finish time each day and starts the load once when a suitable time is forecast. Choose 3 days, 7 days or
+              finish time each day and searches all available forecast days, preferring the first suitable day. Choose 3 days, 7 days or
               Until cancelled. The first day with enough time before the deadline counts as day one.</li>
             <li><strong>Once-off</strong> runs once. <strong>Repeated</strong> runs on the selected weekdays.
               The scheduler chooses a start that fits before <strong>Finish by</strong> on each selected day.</li>
@@ -1307,7 +1340,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
         const finish = windowMinutes(before, search.finish_by);
         if (finish === null || finish < minutes) problem = "Choose a daily finish time that leaves enough time to run.";
       } else if (edit) {
-        if (deadline === null || deadline - minutes * minute <= now || deadline - now > 48 * hour) {
+        if (deadline === null || deadline - minutes * minute <= now || deadline - now > 72 * hour) {
           problem = "Choose a finish time that leaves enough time to run on the original day.";
         }
       } else if (repeat) {
@@ -1374,7 +1407,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       return;
     }
 
-    const intervals = continuousForecast(extractIntervals(plan.timeline, now), Math.ceil(now / minute) * minute);
+    const intervals = continuousForecast(extractIntervals(plan.timeline, now, Date.parse(plan.extended_forecast?.start_ts)), Math.ceil(now / minute) * minute);
     if (!intervals.length) {
       showStatus("The energy plan has no upcoming usable forecast intervals.");
       return;
@@ -1385,7 +1418,13 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       [row.startSoc, row.endSoc, row.floor].every(value => value !== null && value <= 100)) ?
       { capacity: siteCapacity, chargeEfficiency, dischargeEfficiency } : null;
     const reserved = approvedWindows(this._backend?.jobs ?? [], now);
-    const schedule = recommend(intervals, loads.filter(row => !row.problem && !row.repeat && !row.search), battery, reserved);
+    const horizon = intervals.at(-1).end;
+    const candidates = loads.filter(row => !row.problem && !row.repeat).flatMap(row => {
+      if (!row.search) return [{ ...row, deadline: row.deadline ?? Math.min(horizon, now + 72 * hour) }];
+      const windows = futureSearchWindows(row.search, timeZone, now, row.duration, horizon);
+      return windows.length ? [{ ...row, earliest: windows[0][0], deadline: windows.at(-1)[1], searchWindows: windows }] : [];
+    });
+    const schedule = recommend(intervals, candidates, battery, reserved);
     this._renderSchedule(loads, schedule, intervals, battery, timeZone, now, reserved);
     this._renderApproval(loads, schedule, intervals.at(-1).end, now);
     this._get("status").hidden = true;
@@ -1507,7 +1546,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       ...(current.search || proposed.search ? [["Keep looking for", booking =>
         !booking.search ? "—" : booking.search.days === null ? "Until cancelled" : booking.search.days + " days"]] : []),
       ["Power and duration", booking => number.format(booking.power) + " kW · " + booking.duration / 60 + " min"],
-      ["Expected run time", window],
+      ["Expected run time", booking => window(booking) + (booking.indicative ? " · Indicative forecast" : "")],
       ["How it would run", booking => outcome[booking.outcome]],
       ["Load energy mix", mix],
       ["Additional site grid use", grid],
@@ -1581,7 +1620,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
     const jobs = [];
     for (const row of enabled) {
       const start = proposed.get(row.id) ?? null;
-      const deadline = row.deadline ?? horizon;
+      const deadline = row.deadline ?? (horizon === null ? null : Math.min(horizon, now + 72 * hour));
       const label = row.name + " · ";
       if (row.problem) issues.push(label + row.problem);
       else if (!this._automationSelectable(row.start_automation)) {
@@ -1609,8 +1648,10 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
         issues.push(label + "Wait for an up-to-date forecast before scheduling this load.");
       } else if (row.timing === "flexible" && row.policy === "must" && row.deadline === null) {
         issues.push(label + "Choose a finish time for Must run.");
-      } else if (deadline - row.duration <= now || deadline - now > 48 * hour) {
-        issues.push(label + "Choose a finish time within 48 hours that leaves enough time to run.");
+      } else if (deadline - row.duration <= now || deadline - now > 72 * hour) {
+        issues.push(label + "Choose a finish time within 72 hours that leaves enough time to run.");
+      } else if (deadline - now > 48 * hour && !backend?.supports_72h_forecast) {
+        issues.push(label + "Update and restart the Home Assistant scheduler to use the extended forecast.");
       } else if (!edit && start === null && mustRun(row)) {
         issues.push(label + blockedWarning);
       } else if (!edit && start === null && row.timing === "fixed") {
@@ -1802,6 +1843,9 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
           job.note;
       }
       if (job.not_before || job.search?.not_before) time.textContent += " · Not before " + (job.not_before || job.search.not_before);
+      if (job.indicative && ["scheduled", "delayed"].includes(job.status)) {
+        note.textContent = [note.textContent, "Indicative forecast — re-evaluated before starting."].filter(Boolean).join(" ");
+      }
       summary.append(title, time, note);
       if (job.source_warning && job.status !== "cancelled") {
         const warning = document.createElement("div");
@@ -1886,13 +1930,18 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
           amount.textContent = "During run · " + cost(row.cost);
           detail.append(amount);
         }
+        if (intervals.some(interval => interval.indicative && interval.from < row.end && interval.end > row.start)) {
+          const indicative = document.createElement("small");
+          indicative.textContent = "Indicative forecast — re-evaluated before starting.";
+          detail.append(indicative);
+        }
         warningText = preferenceWarning(row, number);
         if (row.not_before) time.title = "Earliest allowed start: " + row.not_before;
         item.append(time);
       } else {
         item.dataset.source = "unplaced";
         if (row.problem) detail.textContent = row.problem;
-        else if (row.search) detail.textContent = "Home Assistant will look for a suitable time after you save.";
+        else if (row.search) detail.textContent = "No suitable time in the available forecast. Home Assistant will keep looking after you save.";
         else if (row.repeat) detail.textContent = "Home Assistant will pick a start time on each selected day.";
         else if (mustRun(row)) {
           detail.textContent = row.timing === "flexible" && row.deadline === null ?
@@ -1922,6 +1971,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       " · Extra grid cost " + cost(schedule.gridCost) + " · Feed-in impact " + cost(schedule.exportImpact);
     const notes = [];
     if (reserved.length) notes.push("Suggested times take other scheduled loads into account.");
+    if (intervals.some(row => row.indicative)) notes.push("Later forecast intervals are indicative; cost and battery impacts may change.");
     if (schedule.jobs.length && schedule.missedChargeTarget) {
       const { at, target, soc } = schedule.missedChargeTarget;
       notes.push("Battery forecast at " + startLabel(at) + ", " + clock.format(at) + " is " +
