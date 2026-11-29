@@ -318,7 +318,13 @@
       "description": "BOM Radar Card",
       "backup_current": true,
       "new_in_version": "2.1.0"
-    },   
+    },
+    "www/cards/em-forecast-tabs.js": {
+      "action": "replace",
+      "description": "Forecast tabs",
+      "backup_current": true,
+      "new_in_version": "2.1.0"
+    },
     "www/addon-iframe-card.js": {
       "action": "replace",
       "description": "Iframe Javascript",
@@ -795,6 +801,11 @@
     "action": "module",
     "new_in_version": "2.1.0"
     },
+    {
+    "url": "/local/cards/em-forecast-tabs.js",
+    "action": "module",
+    "new_in_version": "2.1.0"
+    },  
     {
     "url": "/local/em-events-card.js",
     "action": "remove",
