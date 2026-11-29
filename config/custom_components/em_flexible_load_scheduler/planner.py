@@ -47,6 +47,7 @@ def read_forecast(plan, earliest, now, max_age, capacity):
     timeline = plan.get("timeline")
     if not isinstance(timeline, (list, tuple)):
         return [], None
+    extended_start = timestamp(mapping(plan.get("extended_forecast")).get("start_ts"))
     rows = []
     for raw in timeline:
         if not isinstance(raw, Mapping):
@@ -67,6 +68,8 @@ def read_forecast(plan, earliest, now, max_age, capacity):
             ev_load = nonnegative(inputs.get("ev_charge_kw"))
             if inputs.get("ev_charge_kw") is None:
                 ev_load = nonnegative(ev.get("charge_kw"))
+            if "ev_charge_kw" not in inputs and "charge_kw" not in ev:
+                ev_load = 0
             if house is not None and ev_load is not None:
                 load = house + ev_load
         charge, discharge, grid_import, grid_export = (
@@ -93,6 +96,8 @@ def read_forecast(plan, earliest, now, max_age, capacity):
                     if self_consume and grid_import <= ROUNDING_KW and discharge <= ROUNDING_KW else 0)
         rows.append(dict(
             start=start, end=start + minutes * 60, headroom=headroom, flexible=flexible,
+            indicative=("extended_forecast" in (raw.get("drivers") or []) or
+                        (extended_start is not None and start >= extended_start)),
             charge=charge, discharge=discharge, grid_import=grid_import, grid_export=grid_export,
             start_soc=start_soc, end_soc=end_soc, floor=floor, self_consume=self_consume,
             ev_battery=nonnegative(inputs.get("ev_battery_kw", ev.get("battery_kw"))) or 0,
@@ -131,7 +136,6 @@ def must_run(job):
 
 
 def override_energy(job, mix):
-    """Energy outside the requested source; priority keeps its solar diversion."""
     if not must_run(job) or job["source"] == "grid":
         return 0
     battery = mix["battery"] if job["source"] in ("solar", "priority") else 0
@@ -310,13 +314,29 @@ def possible_starts(intervals, job, placements=()):
     duration = job["duration"]
     earliest = max(intervals[0]["begin"], job.get("earliest", intervals[0]["begin"]))
     latest = min(job["deadline"], intervals[-1]["end"]) - duration
+    windows = job.get("search_windows")
     starts = {earliest, latest}
+    if windows is not None:
+        for opening, closing in windows:
+            starts.update((max(earliest, opening), min(latest, closing - duration)))
     for row in intervals:
         starts.update((row["begin"], row["end"] - duration))
     for placement in placements:
         starts.update((placement["start"], placement["end"], placement["start"] - duration,
                        placement["end"] - duration))
-    return sorted(start for start in starts if earliest <= start <= latest)
+    return sorted(start for start in starts if earliest <= start <= latest
+                  and (windows is None or any(opening <= start and start + duration <= closing
+                                              for opening, closing in windows)))
+
+
+def indicative_window(intervals, start, end):
+    return any(row.get("indicative") and row["begin"] < end and row["end"] > start
+               for row in intervals)
+
+
+def search_day_rank(job):
+    return next((index for index, (opening, closing) in enumerate(job.get("search_windows", ()))
+                 if opening <= job["start"] and job["end"] <= closing), 0)
 
 
 def overlaps(candidate, placements):
@@ -353,7 +373,6 @@ def recommend(intervals, jobs, reserved, capacity, charge_eff, discharge_eff, de
     def compare(a, b):
         left, left_places = a
         right, right_places = b
-        # Never drop a Must run merely to schedule more optional workloads.
         left_must = sum(must_run(job) for job in left_places)
         right_must = sum(must_run(job) for job in right_places)
         if left_must != right_must:
@@ -363,6 +382,9 @@ def recommend(intervals, jobs, reserved, capacity, charge_eff, discharge_eff, de
         for x, y in zip(left[4:], right[4:], strict=True):
             if abs(x - y) > EPS:
                 return -1 if x < y else 1
+        day_difference = sum(map(search_day_rank, left_places)) - sum(map(search_day_rank, right_places))
+        if day_difference:
+            return day_difference
         if (left[0] is None) != (right[0] is None):
             return 1 if left[0] is None else -1
         for x, y in zip(left[:4], right[:4], strict=True):
@@ -443,6 +465,7 @@ def recommend(intervals, jobs, reserved, capacity, charge_eff, discharge_eff, de
     if result is None:
         return {}
     return {job["id"]: dict(start=job["start"], verified=covers_window(intervals, job["start"], job["end"]),
+                            indicative=indicative_window(intervals, job["start"], job["end"]),
                             warning=preference_warning(job, result["mixes"][job["id"]])
                             if covers_window(intervals, job["start"], job["end"]) else UNVERIFIED_WARNING)
             for job in placed}
