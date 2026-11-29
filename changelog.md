@@ -21,7 +21,6 @@
   * Battery Outlook
   * System Limits
   * Solar Headroom
-  * Daily Plan Recap
   * Solar Performance
   * BOM Rain Radar
   * Power Boost
