@@ -34,6 +34,31 @@ class EMForecastTabs extends HTMLElement {
   set hass(hass){this._hass=hass;if(this._child)this._child.hass=hass;this._refresh();}
   getCardSize(){return this._child?.getCardSize?.()||4;}
   connectedCallback(){this._refresh();}
+  _pricingAnnotation(plan, now, viewEnd){
+    if(this._config.storage_key!=='price-and-curtailment-forecast')return null;
+    const rows=(Array.isArray(plan?.timeline)?plan.timeline:[])
+      .map(row=>{
+        const start=Date.parse(row?.ts), explicit=Date.parse(row?.end_ts);
+        return {start,end:Number.isFinite(explicit)?explicit:start+Number(row?.interval_minutes)*60000,inputs:row?.inputs||{}};
+      }).filter(row=>Number.isFinite(row.start)&&Number.isFinite(row.end)&&row.end>row.start)
+      .sort((a,b)=>a.start-b.start);
+    if(!rows.length)return null;
+    const reference=rows.some(row=>Object.prototype.hasOwnProperty.call(row.inputs,'rrp_kwh')) &&
+      !rows.some(row=>Object.prototype.hasOwnProperty.call(row.inputs,'buy_price')||Object.prototype.hasOwnProperty.call(row.inputs,'sell_price'));
+    const valid=v=>(typeof v==='number'||(typeof v==='string'&&v.trim()!==''))&&Number.isFinite(Number(v));
+    const known=row=>reference?valid(row.inputs.rrp_kwh):valid(row.inputs.buy_price)||valid(row.inputs.sell_price);
+    let i=rows.length-1;
+    while(i>=0&&!known(rows[i]))i--;
+    if(i===rows.length-1)return null;
+    const cutoff=rows[i+1].start;
+    const end=Math.min(viewEnd,rows[rows.length-1].end);
+    const x=Math.max(now,cutoff);
+    if(end<=x)return null;
+    return {cutoff,annotation:{x,x2:end,fillColor:'transparent',opacity:0,borderColor:'transparent',
+      label:{text:'Pricing unavailable',orientation:'horizontal',position:'bottom',
+        borderColor:'transparent',offsetY:-4,
+        style:{background:'#596779',color:'#FFFFFF',fontSize:'11px'}}}};
+  }
   _refresh(){
     if(!this._config||!this._hass||!this.isConnected)return;
     let plan=this._hass.states['sensor.energy_manager_plan']?.attributes?.energy_plan;
@@ -46,8 +71,9 @@ class EMForecastTabs extends HTMLElement {
     const now=Math.floor(Date.now()/60000)*60000;
     const x=Math.max(from,now),x2=Math.min(until,now+parseInt(range,10)*3600000);
     const annotations=range!=='24h'&&extended&&x2>x?[{x,x2,fillColor:'#8292A6',opacity:0.16,borderColor:'#8292A6',label:{text:'Indicative forecast',orientation:'horizontal',position:'top',borderColor:'transparent',style:{background:'#596779',color:'#FFFFFF',fontSize:'11px'}}}]:[];
-    // Do not rebuild the graph for unrelated HA state changes. Reconfigure only when range or plan boundary changes.
-    const signature=JSON.stringify([range,ext?.start_ts,ext?.end_ts]);
+    const pricing=this._pricingAnnotation(plan,now,now+parseInt(range,10)*3600000);
+    if(pricing)annotations.push(pricing.annotation);
+    const signature=JSON.stringify([range,ext?.start_ts,ext?.end_ts,pricing?plan?.meta?.generated_at??plan?.summary?.ts??null:null,pricing?.cutoff??null]);
     if(signature===this._signature)return;
     this._signature=signature;
     const cfg=JSON.parse(JSON.stringify(this._config.card));cfg.graph_span=range;
