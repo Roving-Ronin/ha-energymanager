@@ -131,7 +131,7 @@ async def async_setup(hass, config):
     scheduler = Scheduler(hass, config[DOMAIN])
     await scheduler.restore()
     hass.data[DOMAIN] = scheduler
-    for command in (ws_subscribe, ws_approve, ws_cancel, ws_cancel_repeat, ws_retry_stop, ws_unskip, ws_clear_cancelled, ws_clear_completed, ws_edit, ws_edit_preview,
+    for command in (ws_subscribe, ws_approve, ws_cancel, ws_cancel_repeat, ws_retry_stop, ws_unskip, ws_clear_cancelled, ws_clear_completed, ws_clear_skipped, ws_edit, ws_edit_preview,
                     ws_save_favourite, ws_update_favourite, ws_delete_favourite):
         websocket_api.async_register_command(hass, command)
     if hass.is_running:
@@ -198,6 +198,14 @@ async def ws_unskip(hass, connection, msg):
 @websocket_api.async_response
 async def ws_clear_cancelled(hass, connection, msg):
     count = await hass.data[DOMAIN].clear_history("cancelled")
+    connection.send_result(msg["id"], {"count": count})
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/clear_skipped"})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_clear_skipped(hass, connection, msg):
+    count = await hass.data[DOMAIN].clear_history("skipped")
     connection.send_result(msg["id"], {"count": count})
 
 
@@ -284,6 +292,7 @@ class Scheduler:
         self.wake = asyncio.Event()
         self.timer = None
         self.worker = None
+        self.start_inflight = {}
 
     async def restore(self):
         favourite_data = await self.favourite_store.async_load()
@@ -337,6 +346,8 @@ class Scheduler:
             "supports_edit": True,
             "supports_edit_preview": True,
             "supports_clear_completed": True,
+            "supports_clear_skipped": True,
+            "supports_cancel_running": True,
             "supports_forecast_repeats": True,
             "supports_future_day_search": True,
             "supports_72h_forecast": True,
@@ -785,16 +796,26 @@ class Scheduler:
             self.wake.set()
 
     async def cancel(self, job_id):
+        stop = False
         async with self.lock:
             jobs = deepcopy(self.jobs)
-            if job_id not in jobs or jobs[job_id]["status"] not in PENDING:
-                raise vol.Invalid("Only a pending load can be cancelled.")
-            job = jobs[job_id]
-            if job.get("repeat_id"):
+            job = jobs.get(job_id)
+            if job is None or (job["status"] not in PENDING and job["status"] != "running"):
+                raise vol.Invalid("Only a pending or running load can be cancelled.")
+            if job["status"] == "running":
+                job.update(cancel_requested=True, stop_at=time())
+                if job["stop_automation"]:
+                    job.update(status="stopping", note="Cancellation requested. Running the end automation.")
+                    stop = True
+                else:
+                    job.update(status="cancelled", note="Run cancelled manually. No end automation is configured. Home Assistant cannot stop this load automatically; stop it manually.")
+            elif job.get("repeat_id"):
                 job.update(status="skipped", note=MANUAL_SKIP)
             else:
                 job.update(status="cancelled", note="")
             await self.commit(jobs)
+            if stop:
+                self.dispatch(job_id, "stop")
             self.wake.set()
 
     def unskip_until(self, job, repeats, now):
@@ -822,7 +843,10 @@ class Scheduler:
 
     async def clear_history(self, status):
         async with self.lock:
-            jobs = {job_id: job for job_id, job in self.jobs.items() if job["status"] != status}
+            now = time()
+            jobs = {job_id: job for job_id, job in self.jobs.items()
+                    if job["status"] != status or (status == "skipped"
+                        and self.unskip_until(job, self.repeats, now) is not None)}
             removed = len(self.jobs) - len(jobs)
             await self.commit(jobs)
             return removed
@@ -992,7 +1016,12 @@ class Scheduler:
         return min(remaining, default=None)
 
     def dispatch(self, job_id, phase):
-        self.hass.async_create_background_task(self.trigger(job_id, phase), f"{DOMAIN} {phase} {job_id}")
+        if phase == "start":
+            task = self.hass.async_create_background_task(self.trigger(job_id, phase), f"{DOMAIN} {phase} {job_id}")
+            self.start_inflight[job_id] = task
+            task.add_done_callback(lambda done: self.start_inflight.pop(job_id, None))
+        else:
+            self.hass.async_create_background_task(self.trigger(job_id, phase), f"{DOMAIN} {phase} {job_id}")
 
     async def plan_pending(self, jobs, pending, now, dispatch, remaining):
         for job in pending:
@@ -1186,6 +1215,13 @@ class Scheduler:
         dispatch.append(job["id"])
 
     async def trigger(self, job_id, phase):
+        if phase == "stop" and self.jobs[job_id].get("cancel_requested"):
+            start_task = self.start_inflight.get(job_id)
+            if start_task is not None:
+                try:
+                    await asyncio.shield(start_task)
+                except Exception:
+                    LOGGER.exception("Start task failed before cancellation of %s", job_id)
         job = self.jobs[job_id]
         entity = job[f"{phase}_automation"]
         context = Context()
@@ -1240,9 +1276,14 @@ class Scheduler:
                 elif job["status"] == "starting":
                     job.update(status="running", actual_start=triggered_at, stop_at=triggered_at + job["duration"])
             elif phase == "stop" and job["status"] == "stopping":
-                job.update(status="stop_failed" if error else "failed" if job["start_failed"] else "completed",
-                           note=error or ("Stop ran after an error in the start automation."
-                                          if job["start_failed"] else "Stop automation ran."))
+                if job.get("cancel_requested"):
+                    job.update(status="stop_failed" if error else "cancelled",
+                               note=("Cancellation requested. " + error) if error else
+                               "Run cancelled manually. End automation executed successfully.")
+                else:
+                    job.update(status="stop_failed" if error else "failed" if job["start_failed"] else "completed",
+                               note=error or ("Stop ran after an error in the start automation."
+                                              if job["start_failed"] else "Stop automation ran."))
             await self.commit(jobs)
             self.wake.set()
 
