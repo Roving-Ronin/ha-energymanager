@@ -25,7 +25,7 @@ from homeassistant.helpers.storage import Store
 from .automation_filter import AUTOMATION_EXCLUSIONS, excluded
 from .planner import (
     SOURCES, BLOCKED_WARNING, UNVERIFIED_WARNING, assess_must_window, covers_window,
-    edit_impact, must_run, nonnegative, overlaps, preference_warning, read_forecast, recommend, replay,
+    edit_impact, indicative_window, must_run, nonnegative, overlaps, preference_warning, read_forecast, recommend, replay,
 )
 
 DOMAIN = "em_flexible_load_scheduler"
@@ -33,6 +33,7 @@ LOGGER = logging.getLogger(__name__)
 PENDING = {"scheduled", "delayed"}
 ACTIVE = PENDING | {"starting", "running", "stopping", "stop_failed"}
 START_GRACE = 59
+MAX_FORECAST_SECONDS = 72 * 3600
 MAX_ACTIVE = 12
 MAX_FAVOURITES = 20
 HISTORY = 24
@@ -142,7 +143,6 @@ async def async_setup(hass, config):
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/subscribe"})
 def ws_subscribe(hass, connection, msg):
-    """Subscribe to persisted status changes."""
     scheduler = hass.data[DOMAIN]
     unsubscribe = scheduler.subscribe(lambda data: connection.send_event(msg["id"], data))
     connection.subscriptions[msg["id"]] = unsubscribe
@@ -157,7 +157,6 @@ def ws_subscribe(hass, connection, msg):
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_approve(hass, connection, msg):
-    """Save a batch atomically before allowing scheduled actions."""
     ids = await hass.data[DOMAIN].approve(msg["jobs"])
     connection.send_result(msg["id"], {"ids": ids})
 
@@ -340,6 +339,7 @@ class Scheduler:
             "supports_clear_completed": True,
             "supports_forecast_repeats": True,
             "supports_future_day_search": True,
+            "supports_72h_forecast": True,
             "supports_favourites": True,
             "supports_must_run_fallback": True,
             "supports_not_before": True,
@@ -518,6 +518,7 @@ class Scheduler:
                 if result is None:
                     raise vol.Invalid("The forecast or approved runs no longer support this schedule. Review the suggested times.")
                 for job in proposed:
+                    jobs[job["id"]]["indicative"] = indicative_window(intervals, job["start"], job["end"])
                     if must_run(job):
                         jobs[job["id"]]["source_warning"] = (
                             preference_warning(job, result["mixes"][job["id"]])
@@ -555,15 +556,15 @@ class Scheduler:
         before = item.get("not_before")
         if before is not None or earliest is not None:
             if (not before or read_clock(before) is None or type(earliest) is not int
-                    or deadline is None or not now - 90000 <= earliest <= now + 172800
+                    or deadline is None or not now - 90000 <= earliest <= now + MAX_FORECAST_SECONDS
                     or earliest % 60 or deadline - earliest > 90000
                     or datetime.fromtimestamp(earliest, self.schedule_zone()).strftime("%H:%M") != before
                     or deadline - max(now, earliest) < item["duration"]):
                 raise vol.Invalid("The permitted operating window is invalid or too short for this workload.")
-        if deadline is None or not now < deadline <= now + 172800 or deadline - item["duration"] <= now:
+        if deadline is None or not now < deadline <= now + MAX_FORECAST_SECONDS or deadline - item["duration"] <= now:
             raise vol.Invalid(f"{item['name']} needs a future finish time with enough time to run.")
 
-    def search_window(self, job, now):
+    def search_windows(self, job, now, horizon=None):
         zone = self.schedule_zone()
         today = datetime.fromtimestamp(now, zone).date()
         rule = job["search"]
@@ -577,11 +578,25 @@ class Scheduler:
             if days is not None:
                 last_day = first_day + timedelta(days=days - 1)
         while last_day is None or day <= last_day:
+            if horizon is not None and datetime.combine(day, clock_time.min, tzinfo=zone).timestamp() >= horizon:
+                break
             earliest, deadline = daily_window(day, rule, zone)
             if earliest is not None and deadline is not None and deadline - job["duration"] >= max(now, earliest):
-                return day.isoformat(), int(earliest), int(deadline)
+                if horizon is None or min(deadline, horizon) - max(now, earliest) >= job["duration"]:
+                    yield day.isoformat(), int(earliest), int(deadline)
             day += timedelta(days=1)
-        return None
+
+    def search_window(self, job, now):
+        return next(self.search_windows(job, now), None)
+
+    def search_candidate(self, job, now, intervals):
+        if job["policy"] != "search" or not intervals:
+            return job
+        windows = [(opening, closing) for _, opening, closing in
+                   self.search_windows(job, now, intervals[-1]["end"])]
+        if not windows:
+            return dict(job, search_windows=[])
+        return dict(job, earliest=windows[0][0], deadline=windows[-1][1], search_windows=windows)
 
     def prepare_search(self, item, now, original=None):
         search_from = original.get("search_from") if original else None
@@ -613,7 +628,7 @@ class Scheduler:
         return dict(
             item, approval=approval, created=created, start=start, stop_at=None,
             actual_start=None, status="scheduled" if item.get("start") is not None else "delayed",
-            note="", start_failed=False,
+            note="", start_failed=False, indicative=False,
         )
 
     def validate_edit(self, item, now):
@@ -656,7 +671,8 @@ class Scheduler:
         fixed_start = job["approval"]["start"] if saved and job["timing"] == "fixed" else None
         start = fixed_start
         if start is None:
-            start = await self.find_edit_start(job, intervals, reserved, args)
+            candidate = self.search_candidate(job, time(), intervals)
+            start = await self.find_edit_start(candidate, intervals, reserved, args)
         if start is None and saved and must_run(job) and not intervals:
             start = job.get("start")
             if start is None:
@@ -693,7 +709,7 @@ class Scheduler:
         return dict(start=start, end=end, deadline=job["deadline"], not_before=job.get("not_before") or (job.get("search") or {}).get("not_before"), power=job["power"],
                     duration=job["duration"], source=job["source"], timing=job["timing"],
                     policy=job["policy"], search=job.get("search"), outcome=outcome, impact=impact,
-                    warning=warning)
+                    warning=warning, indicative=start is not None and indicative_window(intervals, start, end))
 
     async def make_edit_preview(self, item, original, now):
         intervals, reserved, args = self.edit_forecast(item, now)
@@ -842,7 +858,6 @@ class Scheduler:
         )
 
     def create_daily_runs(self, jobs, repeats, now):
-        """Materialize only today's selected occurrence and record it in the same write."""
         if not repeats:
             return None
         zone = self.schedule_zone()
@@ -990,8 +1005,6 @@ class Scheduler:
                 job.update(status="skipped", start=None, note="No suitable time was found before the search period ended.")
             else:
                 _, earliest, deadline = window
-                if deadline != job["deadline"]:
-                    job["start"] = None
                 job.update(earliest=earliest, deadline=deadline)
         pending = [job for job in pending if job["status"] in PENDING]
         fixed = [job for job in pending if job["timing"] == "fixed" and job["approval"]["start"] is not None]
@@ -1023,6 +1036,7 @@ class Scheduler:
                            note="The fixed start is outside the permitted operating window.")
                 continue
             if job["start"] > now:
+                job["indicative"] = indicative_window(intervals, job["start"], job["start"] + job["duration"])
                 if must_run(job):
                     assessment = await assess(job, job["start"], others)
                     job["source_warning"] = assessment["warning"]
@@ -1086,16 +1100,29 @@ class Scheduler:
                 reserved.append(self.reservation(job))
 
         unplanned = [job for job in unplanned if job["status"] in PENDING]
+        candidates = [self.search_candidate(job, (job["start"] if job["start"] is not None
+                      and 0 <= now - job["start"] <= 10 else now), intervals) for job in unplanned]
+        candidates_by_id = {job["id"]: job for job in candidates}
         plans = await self.hass.async_add_executor_job(
-            recommend, intervals, unplanned, reserved, capacity, *efficiencies, True) if intervals and unplanned else {}
+            recommend, intervals, candidates, reserved, capacity, *efficiencies, True) if intervals and candidates else {}
         for job in sorted(unplanned, key=lambda job: (plans.get(job["id"], {}).get("start", float("inf")),
                                                        not must_run(job), job["id"])):
             latest = job["deadline"] - job["duration"]
             plan = plans.get(job["id"], {})
             start = plan.get("start")
+            job["indicative"] = bool(plan.get("indicative"))
+            if job["policy"] == "search" and start is not None:
+                selected = next(((opening, closing) for opening, closing in
+                                 candidates_by_id[job["id"]].get("search_windows", ())
+                                 if opening <= start and start + job["duration"] <= closing), None)
+                if selected is None:
+                    start = None
+                else:
+                    job["earliest"], job["deadline"] = selected
+                    latest = job["deadline"] - job["duration"]
             if start is not None and job.get("earliest", start) <= start <= now:
                 window = dict(job, start=now, end=now + job["duration"])
-                if not overlaps(window, reserved):
+                if not overlaps(window, reserved) and (job["policy"] != "search" or now + job["duration"] <= job["deadline"] + 10):
                     if must_run(job):
                         assessment = await assess(job, now, reserved)
                         if assessment["blocked"]:
@@ -1109,6 +1136,7 @@ class Scheduler:
                 start = None
             if job["policy"] == "search":
                 job.update(start=start, status="scheduled" if start is not None else "delayed",
+                           indicative=bool(start is not None and plan.get("indicative")),
                            note="" if start is not None else "Waiting for a suitable time.")
                 remaining.append(start if start is not None else max(now, latest) + 1)
             elif now >= latest:
@@ -1154,7 +1182,7 @@ class Scheduler:
     def mark_start(job, now, dispatch, note):
         if now < job.get("earliest", now):
             raise HomeAssistantError("Cannot start before the permitted operating window.")
-        job.update(status="starting", actual_start=now, stop_at=now + job["duration"], note=note)
+        job.update(status="starting", actual_start=now, stop_at=now + job["duration"], note=note, indicative=False)
         dispatch.append(job["id"])
 
     async def trigger(self, job_id, phase):
