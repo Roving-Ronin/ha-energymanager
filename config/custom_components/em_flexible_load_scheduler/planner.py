@@ -310,6 +310,12 @@ def edit_impact(intervals, job, reserved, capacity, charge_eff, discharge_eff):
     return dict(mix=mix, **changes)
 
 
+def fits_search_window(job, start):
+    windows = job.get("search_windows")
+    return windows is None or any(opening <= start and start + job["duration"] <= closing
+                                  for opening, closing in windows)
+
+
 def possible_starts(intervals, job, placements=()):
     duration = job["duration"]
     earliest = max(intervals[0]["begin"], job.get("earliest", intervals[0]["begin"]))
@@ -324,9 +330,7 @@ def possible_starts(intervals, job, placements=()):
     for placement in placements:
         starts.update((placement["start"], placement["end"], placement["start"] - duration,
                        placement["end"] - duration))
-    return sorted(start for start in starts if earliest <= start <= latest
-                  and (windows is None or any(opening <= start and start + duration <= closing
-                                              for opening, closing in windows)))
+    return sorted(start for start in starts if earliest <= start <= latest and fits_search_window(job, start))
 
 
 def indicative_window(intervals, start, end):
@@ -335,6 +339,8 @@ def indicative_window(intervals, start, end):
 
 
 def search_day_rank(job):
+    if job.get("policy") != "search":
+        return 0
     return next((index for index, (opening, closing) in enumerate(job.get("search_windows", ()))
                  if opening <= job["start"] and job["end"] <= closing), 0)
 
@@ -348,7 +354,7 @@ def overlaps(candidate, placements):
 
 def assess_must_window(intervals, job, reserved, capacity, charge_eff, discharge_eff):
     window = dict(job, end=job["start"] + job["duration"])
-    if window["start"] < job.get("earliest", window["start"]):
+    if window["start"] < job.get("earliest", window["start"]) or not fits_search_window(job, window["start"]):
         return {"blocked": True, "warning": "Cannot start before the permitted operating window."}
     if overlaps(window, reserved):
         return {"blocked": True, "warning": "Must run — another run using the same automation overlaps this time."}
@@ -408,6 +414,8 @@ def recommend(intervals, jobs, reserved, capacity, charge_eff, discharge_eff, de
             earliest = max(intervals[0]["begin"], job.get("earliest", intervals[0]["begin"]))
             latest = min(job["deadline"], intervals[-1]["end"]) - job["duration"]
             for minute_start in range(ceil(earliest / 60) * 60, floor(latest / 60) * 60 + 1, 60):
+                if not fits_search_window(job, minute_start):
+                    continue
                 candidate = window(job, minute_start)
                 result = None if overlaps(candidate, reserved) else evaluate([*reserved, candidate])
                 if result is not None:
@@ -451,7 +459,7 @@ def recommend(intervals, jobs, reserved, capacity, charge_eff, discharge_eff, de
         for other in windows:
             starts.update((other["start"] - job["duration"], other["end"]))
         for start in sorted(starts, reverse=True):
-            if not earliest <= start <= latest or start + job["duration"] <= horizon:
+            if not earliest <= start <= latest or start + job["duration"] <= horizon or not fits_search_window(job, start):
                 continue
             candidate = window(job, start)
             if not overlaps(candidate, windows) and evaluate([*windows, candidate]) is not None:
