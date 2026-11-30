@@ -7,6 +7,27 @@ const minute = 60000;
 const hour = 60 * minute;
 const energyTolerance = 1e-7;
 
+function schedulerErrorMessage(error, fallback) {
+  const code = error?.code;
+  if (["scheduler_validation", "scheduler_storage", "scheduler_error"].includes(code)) {
+    const message = typeof error.message === "string" ? error.message.trim() : "";
+    return message || fallback;
+  }
+  if (["unauthorized", "forbidden", "permission_denied"].includes(code)) {
+    return "You do not have permission to perform this action.";
+  }
+  if (code === "invalid_format") {
+    return fallback + " Check the entered settings and try again.";
+  }
+  if (code === "unknown_command") {
+    return "This action is unavailable. Update and restart the Home Assistant scheduler, then refresh the dashboard.";
+  }
+  if (["connection_lost", "cannot_connect", "disconnected", 1, 3].includes(code)) {
+    return "Could not communicate with Home Assistant. Please try again.";
+  }
+  return fallback;
+}
+
 function finite(value) {
   if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
   const parsed = Number(value);
@@ -1101,7 +1122,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       this._favouriteStatus(message);
       return result ?? true;
     } catch (error) {
-      this._favouriteStatus(error?.message || "Could not save the favourite change.");
+      this._favouriteStatus(schedulerErrorMessage(error, "Could not save the favourite change."));
       return null;
     } finally {
       this._favouriteSaving = false;
@@ -1464,7 +1485,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
         this._render();
       }).catch(error => {
         if (this._editing !== edit || edit.preview !== preview) return;
-        preview.error = error?.message || "Could not estimate this change.";
+        preview.error = schedulerErrorMessage(error, "Could not estimate this change.");
         this._render();
       });
     }
@@ -1721,10 +1742,10 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       this._actionStatus(drafts.some(draft => draft.data.repeat) ? "Schedule saved." :
         drafts.length === 1 ? "Load scheduled." : drafts.length + " loads scheduled.");
     } catch (error) {
-      const message = error?.message
-        ?.replace("The forecast or approved runs no longer support this schedule.", "The forecast or other scheduled loads no longer allow these times.")
+      const message = schedulerErrorMessage(error, "Could not save the schedule.")
+        .replace("The forecast or approved runs no longer support this schedule.", "The forecast or other scheduled loads no longer allow these times.")
         .replace("overlaps another approved run using the same automation.", "overlaps another scheduled load that uses the same automation.");
-      this._actionStatus(message || "Could not save the schedule.");
+      this._actionStatus(message);
       if (this._editing) this._editing.preview = null;
     } finally {
       this._saving = false;
@@ -1737,7 +1758,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       await this._hass.callWS({ type: schedulerDomain + "/" + action, job_id: job.id });
       this._actionStatus(message);
     } catch (error) {
-      this._actionStatus(error?.message || "Could not update the run.");
+      this._actionStatus(schedulerErrorMessage(error, "Could not update the run."));
     }
   }
 
@@ -1747,7 +1768,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       const { count } = await this._hass.callWS({ type: schedulerDomain + "/clear_" + status });
       this._actionStatus("Cleared " + count + " " + status + (count === 1 ? " run." : " runs."));
     } catch (error) {
-      this._actionStatus(error?.message || "Could not clear " + status + " runs.");
+      this._actionStatus(schedulerErrorMessage(error, "Could not clear " + status + " runs."));
     } finally {
       button.disabled = false;
     }
