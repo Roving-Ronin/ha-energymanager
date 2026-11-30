@@ -63,6 +63,7 @@ APPROVAL = {
     vol.Optional("deadline"): int,
     vol.Optional("earliest"): int,
     vol.Optional("not_before"): str,
+    vol.Optional("daily_not_before"): bool,
     vol.Optional("search"): {
         vol.Required("finish_by"): str,
         vol.Optional("not_before"): str,
@@ -393,6 +394,7 @@ class Scheduler:
             "supports_favourites": True,
             "supports_must_run_fallback": True,
             "supports_not_before": True,
+            "supports_daily_not_before": True,
             "max_favourites": MAX_FAVOURITES,
             "favourites": deepcopy(sorted(self.favourites.values(),
                                          key=lambda entry: (entry["name"].casefold(), entry["id"]))),
@@ -592,6 +594,8 @@ class Scheduler:
                 raise SchedulerValidationError("A future-day search uses a daily finish time.")
         elif search is not None:
             raise SchedulerValidationError("Choose Keep looking on future days to set a search period.")
+        if item.get("daily_not_before") and ("repeat" in item or search is not None or item["policy"] == "search"):
+            raise SchedulerValidationError("Daily Not before without a finish time is only for once-off runs.")
         if item["duration"] % 60:
             raise SchedulerValidationError(f"{name} needs a whole-minute duration.")
         if not self.automation_selectable(item["start_automation"]):
@@ -604,7 +608,12 @@ class Scheduler:
         deadline = item.get("deadline")
         earliest = item.get("earliest")
         before = item.get("not_before")
-        if before is not None or earliest is not None:
+        if item.get("daily_not_before"):
+            if (not before or read_clock(before) is None or earliest is not None or deadline is None
+                    or not now < deadline <= now + MAX_FORECAST_SECONDS
+                    or not self.daily_not_before_windows(item, now)):
+                raise SchedulerValidationError("No permitted operating window can fit this workload. Adjust the duration or times.")
+        elif before is not None or earliest is not None:
             if (not before or read_clock(before) is None or type(earliest) is not int
                     or deadline is None or not now - 90000 <= earliest <= now + MAX_FORECAST_SECONDS
                     or earliest % 60 or deadline - earliest > 90000
@@ -613,6 +622,35 @@ class Scheduler:
                 raise SchedulerValidationError("The permitted operating window is invalid or too short for this workload.")
         if deadline is None or not now < deadline <= now + MAX_FORECAST_SECONDS or deadline - item["duration"] <= now:
             raise SchedulerValidationError(f"{item['name']} needs a future finish time with enough time to run.")
+
+    def daily_not_before_windows(self, job, now):
+        zone = self.schedule_zone()
+        day = datetime.fromtimestamp(now, zone).date()
+        deadline = job["deadline"]
+        windows = []
+        for offset in range(5):
+            current = day + timedelta(days=offset)
+            opening = local_timestamp(current, job["not_before"], zone)
+            midnight = local_timestamp(current + timedelta(days=1), "00:00", zone)
+            if opening is None or midnight is None:
+                continue
+            if opening >= deadline:
+                break
+            closing = min(midnight, deadline)
+            if closing - max(now, opening) >= job["duration"]:
+                windows.append((int(opening), int(closing)))
+        return windows
+
+    def daily_window_allows(self, job, start, grace=0):
+        return not job.get("daily_not_before") or any(
+            opening <= start and start + job["duration"] <= closing + grace
+            for opening, closing in self.daily_not_before_windows(job, start - grace))
+
+    def latest_start(self, job, now, grace=0):
+        if job.get("daily_not_before"):
+            windows = self.daily_not_before_windows(job, now - grace)
+            return windows[-1][1] - job["duration"] if windows else None
+        return job["deadline"] - job["duration"]
 
     def search_windows(self, job, now, horizon=None):
         zone = self.schedule_zone()
@@ -640,6 +678,9 @@ class Scheduler:
         return next(self.search_windows(job, now), None)
 
     def search_candidate(self, job, now, intervals):
+        if job.get("daily_not_before"):
+            windows = self.daily_not_before_windows(job, now)
+            return dict(job, search_windows=windows)
         if job["policy"] != "search" or not intervals:
             return job
         windows = [(opening, closing) for _, opening, closing in
@@ -670,7 +711,9 @@ class Scheduler:
         if start is not None and (start <= now or start < item.get("earliest", start) or start + duration > deadline):
             raise SchedulerValidationError(f"The suggested start for {name} has expired. Review the refreshed times.")
         if start is None and item["policy"] == "must":
-            start = deadline - duration
+            start = self.latest_start(item, now)
+        if start is not None and not self.daily_window_allows(item, start):
+            raise SchedulerValidationError("The suggested start is outside the permitted operating window.")
         if start is not None:
             window = dict(item, start=start, end=start + duration)
             if overlaps(window, self.approved_windows(jobs)):
@@ -697,6 +740,8 @@ class Scheduler:
         run_date = datetime.fromtimestamp(original["deadline"], zone).date()
         if datetime.fromtimestamp(item["deadline"], zone).date() != run_date:
             raise SchedulerValidationError("The edited finish time must be on the original finish date.")
+        if original.get("repeat_id") and item.get("daily_not_before"):
+            raise SchedulerValidationError("Choose a finish time for this repeated run.")
         if original.get("repeat_id") and item.get("not_before") and datetime.fromtimestamp(
                 item["earliest"], zone).date().isoformat() != original["run_date"]:
             raise SchedulerValidationError("The edited opening time must be on the original occurrence day.")
@@ -726,7 +771,9 @@ class Scheduler:
         if start is None and saved and must_run(job) and not intervals:
             start = job.get("start")
             if start is None:
-                start = job["deadline"] - job["duration"]
+                start = self.latest_start(job, time())
+        if start is not None and not self.daily_window_allows(job, start):
+            start = None
 
         end = None if start is None else start + job["duration"]
         impact = None
@@ -758,14 +805,14 @@ class Scheduler:
 
         return dict(start=start, end=end, deadline=job["deadline"], not_before=job.get("not_before") or (job.get("search") or {}).get("not_before"), power=job["power"],
                     duration=job["duration"], source=job["source"], timing=job["timing"],
-                    policy=job["policy"], search=job.get("search"), outcome=outcome, impact=impact,
+                    policy=job["policy"], search=job.get("search"), daily_not_before=bool(job.get("daily_not_before")), outcome=outcome, impact=impact,
                     warning=warning, indicative=start is not None and indicative_window(intervals, start, end))
 
     async def make_edit_preview(self, item, original, now):
         intervals, reserved, args = self.edit_forecast(item, now)
         changed = any(item.get(key) != original.get(key) for key in (
             "name", "power", "duration", "source", "timing", "policy", "search",
-            "start_automation", "stop_automation", "not_before",
+            "start_automation", "stop_automation", "not_before", "daily_not_before",
         )) or (item["policy"] != "search" and item["deadline"] != original["deadline"])
         current = await self.estimate_edit_schedule(original, intervals, reserved, args, saved=True)
         draft = self.prepare_search(item, now, original) if changed and item["policy"] == "search" else item
@@ -1074,6 +1121,9 @@ class Scheduler:
             else:
                 _, earliest, deadline = window
                 job.update(earliest=earliest, deadline=deadline)
+        for job in pending:
+            if job["status"] in PENDING and job.get("daily_not_before") and job["timing"] != "fixed" and self.latest_start(job, now, 10) is None:
+                job.update(status="failed" if must_run(job) else "skipped", note="No suitable window was available by the deadline.")
         pending = [job for job in pending if job["status"] in PENDING]
         fixed = [job for job in pending if job["timing"] == "fixed" and job["approval"]["start"] is not None]
         unplanned = [job for job in pending if job["timing"] == "flexible" or job["approval"]["start"] is None]
@@ -1099,7 +1149,7 @@ class Scheduler:
         for job in sorted(fixed, key=lambda job: job["start"]):
             others = active + [self.reservation(other) for other in fixed
                                if other["id"] != job["id"] and other["status"] in PENDING]
-            if job["start"] < job.get("earliest", job["start"]):
+            if job["start"] < job.get("earliest", job["start"]) or not self.daily_window_allows(job, job["start"]):
                 job.update(status="failed" if must_run(job) else "skipped",
                            note="The fixed start is outside the permitted operating window.")
                 continue
@@ -1112,6 +1162,9 @@ class Scheduler:
                 continue
             if now - job["start"] > START_GRACE:
                 job.update(status="failed" if must_run(job) else "skipped", note="Home Assistant missed the fixed start time.")
+                continue
+            if not self.daily_window_allows(job, now, 10):
+                job.update(status="failed" if must_run(job) else "skipped", note="The fixed start is outside the permitted operating window.")
                 continue
             window = self.reservation(job)
             if overlaps(window, active):
@@ -1139,10 +1192,12 @@ class Scheduler:
         reserved = active + [self.reservation(job) for job in fixed if job["status"] in PENDING]
         urgent = sorted((job for job in unplanned if must_run(job)
                          and job.get("earliest", now) <= now
-                         and job["deadline"] - job["duration"] <= now),
+                         and self.latest_start(job, now, 10) is not None
+                         and self.latest_start(job, now, 10) <= now
+                         and self.daily_window_allows(job, now, 10)),
                         key=lambda job: (job["deadline"], job["id"]))
         for job in urgent:
-            latest = job["deadline"] - job["duration"]
+            latest = self.latest_start(job, now, 10)
             if now - latest > START_GRACE:
                 set_must_failure(job, "Home Assistant missed the latest start time.")
                 continue
@@ -1158,6 +1213,7 @@ class Scheduler:
         due = sorted((job for job in unplanned if job["status"] in PENDING and must_run(job)
                       and job["start"] is not None and job.get("earliest", now) <= now
                       and 0 <= now - job["start"] <= START_GRACE
+                      and self.daily_window_allows(job, now, 10)
                       and (not intervals or intervals[0]["begin"] > job["start"])),
                      key=lambda job: (job["start"], job["id"]))
         for job in due:
@@ -1175,7 +1231,7 @@ class Scheduler:
             recommend, intervals, candidates, reserved, capacity, *efficiencies, True) if intervals and candidates else {}
         for job in sorted(unplanned, key=lambda job: (plans.get(job["id"], {}).get("start", float("inf")),
                                                        not must_run(job), job["id"])):
-            latest = job["deadline"] - job["duration"]
+            latest = self.latest_start(job, now, 10)
             plan = plans.get(job["id"], {})
             start = plan.get("start")
             job["indicative"] = bool(plan.get("indicative"))
@@ -1188,7 +1244,9 @@ class Scheduler:
                 else:
                     job["earliest"], job["deadline"] = selected
                     latest = job["deadline"] - job["duration"]
-            if start is not None and job.get("earliest", start) <= start <= now:
+            if start is not None and not self.daily_window_allows(job, start):
+                start = None
+            if start is not None and job.get("earliest", start) <= start <= now and self.daily_window_allows(job, now, 10):
                 window = dict(job, start=now, end=now + job["duration"])
                 if not overlaps(window, reserved) and (job["policy"] != "search" or now + job["duration"] <= job["deadline"] + 10):
                     if must_run(job):
@@ -1201,6 +1259,8 @@ class Scheduler:
                         self.mark_start(job, now, dispatch, "Starting in a forecast window.")
                         reserved.append(self.reservation(job))
                         continue
+                start = None
+            if job.get("daily_not_before") and start is not None and start <= now:
                 start = None
             if job["policy"] == "search":
                 job.update(start=start, status="scheduled" if start is not None else "delayed",
@@ -1231,7 +1291,7 @@ class Scheduler:
                     for other in reserved:
                         candidates.update((other["start"] - job["duration"], other["end"]))
                     for candidate in sorted(candidates, reverse=True):
-                        if max(now, job.get("earliest", now)) <= candidate <= latest and candidate > now and not overlaps(
+                        if max(now, job.get("earliest", now)) <= candidate <= latest and candidate > now and self.daily_window_allows(job, candidate) and not overlaps(
                                 dict(job, start=candidate, end=candidate + job["duration"]), reserved):
                             fallback = candidate
                             break
