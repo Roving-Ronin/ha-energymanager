@@ -3,6 +3,7 @@
 import asyncio
 from copy import deepcopy
 from datetime import UTC, date, datetime, time as clock_time, timedelta
+from functools import wraps
 from hashlib import sha256
 import json
 import logging
@@ -127,6 +128,31 @@ def daily_window(day, rule, zone):
     return local_timestamp(day, before, zone), local_timestamp(end_day, finish, zone)
 
 
+class SchedulerValidationError(vol.Invalid):
+    pass
+
+
+class SchedulerStorageError(HomeAssistantError):
+    pass
+
+
+def handle_scheduler_errors(handler):
+    @wraps(handler)
+    async def wrapped(hass, connection, msg):
+        try:
+            await handler(hass, connection, msg)
+        except SchedulerValidationError as error:
+            connection.send_error(msg["id"], "scheduler_validation", str(error))
+        except SchedulerStorageError as error:
+            LOGGER.exception("Could not verify scheduler storage during %s", msg["type"])
+            connection.send_error(msg["id"], "scheduler_storage", str(error))
+        except Exception:
+            LOGGER.exception("Flexible load scheduler command failed: %s", msg["type"])
+            connection.send_error(msg["id"], "scheduler_error",
+                                  "An unexpected error occurred. Check the Home Assistant system log for details.")
+    return wrapped
+
+
 async def async_setup(hass, config):
     scheduler = Scheduler(hass, config[DOMAIN])
     await scheduler.restore()
@@ -156,6 +182,7 @@ def ws_subscribe(hass, connection, msg):
 })
 @websocket_api.require_admin
 @websocket_api.async_response
+@handle_scheduler_errors
 async def ws_approve(hass, connection, msg):
     ids = await hass.data[DOMAIN].approve(msg["jobs"])
     connection.send_result(msg["id"], {"ids": ids})
@@ -164,6 +191,7 @@ async def ws_approve(hass, connection, msg):
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/cancel", vol.Required("job_id"): str})
 @websocket_api.require_admin
 @websocket_api.async_response
+@handle_scheduler_errors
 async def ws_cancel(hass, connection, msg):
     await hass.data[DOMAIN].cancel(msg["job_id"])
     connection.send_result(msg["id"])
@@ -172,6 +200,7 @@ async def ws_cancel(hass, connection, msg):
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/cancel_repeat", vol.Required("job_id"): str})
 @websocket_api.require_admin
 @websocket_api.async_response
+@handle_scheduler_errors
 async def ws_cancel_repeat(hass, connection, msg):
     await hass.data[DOMAIN].cancel_repeat(msg["job_id"])
     connection.send_result(msg["id"])
@@ -180,6 +209,7 @@ async def ws_cancel_repeat(hass, connection, msg):
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/retry_stop", vol.Required("job_id"): str})
 @websocket_api.require_admin
 @websocket_api.async_response
+@handle_scheduler_errors
 async def ws_retry_stop(hass, connection, msg):
     await hass.data[DOMAIN].retry_stop(msg["job_id"])
     connection.send_result(msg["id"])
@@ -188,6 +218,7 @@ async def ws_retry_stop(hass, connection, msg):
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/unskip", vol.Required("job_id"): str})
 @websocket_api.require_admin
 @websocket_api.async_response
+@handle_scheduler_errors
 async def ws_unskip(hass, connection, msg):
     await hass.data[DOMAIN].unskip(msg["job_id"])
     connection.send_result(msg["id"])
@@ -196,6 +227,7 @@ async def ws_unskip(hass, connection, msg):
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/clear_cancelled"})
 @websocket_api.require_admin
 @websocket_api.async_response
+@handle_scheduler_errors
 async def ws_clear_cancelled(hass, connection, msg):
     count = await hass.data[DOMAIN].clear_history("cancelled")
     connection.send_result(msg["id"], {"count": count})
@@ -204,6 +236,7 @@ async def ws_clear_cancelled(hass, connection, msg):
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/clear_skipped"})
 @websocket_api.require_admin
 @websocket_api.async_response
+@handle_scheduler_errors
 async def ws_clear_skipped(hass, connection, msg):
     count = await hass.data[DOMAIN].clear_history("skipped")
     connection.send_result(msg["id"], {"count": count})
@@ -212,6 +245,7 @@ async def ws_clear_skipped(hass, connection, msg):
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/clear_completed"})
 @websocket_api.require_admin
 @websocket_api.async_response
+@handle_scheduler_errors
 async def ws_clear_completed(hass, connection, msg):
     count = await hass.data[DOMAIN].clear_history("completed")
     connection.send_result(msg["id"], {"count": count})
@@ -224,6 +258,7 @@ async def ws_clear_completed(hass, connection, msg):
 })
 @websocket_api.require_admin
 @websocket_api.async_response
+@handle_scheduler_errors
 async def ws_edit(hass, connection, msg):
     await hass.data[DOMAIN].edit(msg["job"], msg.get("review"))
     connection.send_result(msg["id"])
@@ -235,6 +270,7 @@ async def ws_edit(hass, connection, msg):
 })
 @websocket_api.require_admin
 @websocket_api.async_response
+@handle_scheduler_errors
 async def ws_edit_preview(hass, connection, msg):
     preview = await hass.data[DOMAIN].edit_preview(msg["job"])
     connection.send_result(msg["id"], preview)
@@ -247,6 +283,7 @@ async def ws_edit_preview(hass, connection, msg):
 })
 @websocket_api.require_admin
 @websocket_api.async_response
+@handle_scheduler_errors
 async def ws_save_favourite(hass, connection, msg):
     favourite = await hass.data[DOMAIN].save_favourite(msg["name"], msg["settings"])
     connection.send_result(msg["id"], favourite)
@@ -260,6 +297,7 @@ async def ws_save_favourite(hass, connection, msg):
 })
 @websocket_api.require_admin
 @websocket_api.async_response
+@handle_scheduler_errors
 async def ws_update_favourite(hass, connection, msg):
     favourite = await hass.data[DOMAIN].save_favourite(
         msg["name"], msg["settings"], msg["favourite_id"])
@@ -272,6 +310,7 @@ async def ws_update_favourite(hass, connection, msg):
 })
 @websocket_api.require_admin
 @websocket_api.async_response
+@handle_scheduler_errors
 async def ws_delete_favourite(hass, connection, msg):
     await hass.data[DOMAIN].delete_favourite(msg["favourite_id"])
     connection.send_result(msg["id"])
@@ -375,7 +414,7 @@ class Scheduler:
         await self.store.async_save(saved)
         # Home Assistant's Store logs some write errors instead of raising them.
         if await self.store.async_load() != saved:
-            raise HomeAssistantError("Could not verify the saved load schedule.")
+            raise SchedulerStorageError("Could not verify the saved load schedule. Please try again.")
         self.jobs = jobs
         self.repeats = repeats
         self.publish_snapshot()
@@ -394,50 +433,50 @@ class Scheduler:
         settings = deepcopy(settings)
         settings["name"] = settings["name"].strip()
         if not name or not settings["name"]:
-            raise vol.Invalid("Enter a favourite name and a workload name.")
+            raise SchedulerValidationError("Enter a favourite name and a workload name.")
         if (isinstance(settings["power"], bool) or not isfinite(settings["power"])
                 or type(settings["minutes"]) is not int):
-            raise vol.Invalid("Enter a valid power and whole-minute duration.")
+            raise SchedulerValidationError("Enter a valid power and whole-minute duration.")
         finish = read_clock(settings["deadline"]) if settings["deadline"] else None
         if settings["deadline"] and finish is None:
-            raise vol.Invalid("Choose a valid finish-by time.")
+            raise SchedulerValidationError("Choose a valid finish-by time.")
         before = settings.get("not_before", "")
         if before and read_clock(before) is None:
-            raise vol.Invalid("Choose a valid not-before time.")
+            raise SchedulerValidationError("Choose a valid not-before time.")
         if before and settings["deadline"] and window_minutes(before, settings["deadline"]) < settings["minutes"]:
-            raise vol.Invalid("The permitted operating window is shorter than the workload duration.")
+            raise SchedulerValidationError("The permitted operating window is shorter than the workload duration.")
         if before and not settings["deadline"] and 1440 - read_clock(before) < settings["minutes"]:
-            raise vol.Invalid("The workload cannot finish before midnight; choose a finish-by time.")
+            raise SchedulerValidationError("The workload cannot finish before midnight; choose a finish-by time.")
         days = settings["weekdays"]
         if len(set(days)) != len(days) or any(type(day) is not int or not 0 <= day <= 6 for day in days):
-            raise vol.Invalid("Choose distinct weekdays.")
+            raise SchedulerValidationError("Choose distinct weekdays.")
         enabled = settings["enabled"]
         repeated = settings["cadence"] == "repeated"
         searching = settings["policy"] == "search"
         if searching and (settings["timing"] != "flexible" or repeated or not enabled):
-            raise vol.Invalid("Future-day search requires a flexible, one-off scheduled load.")
+            raise SchedulerValidationError("Future-day search requires a flexible, one-off scheduled load.")
         if enabled and (repeated or searching):
             if finish is None or window_minutes(before, settings["deadline"]) < settings["minutes"]:
-                raise vol.Invalid("Choose a daily finish time that leaves enough time to run.")
+                raise SchedulerValidationError("Choose a daily finish time that leaves enough time to run.")
             if repeated and not days:
-                raise vol.Invalid("Select at least one weekday.")
+                raise SchedulerValidationError("Select at least one weekday.")
         if enabled and settings["timing"] == "flexible" and settings["policy"] == "must" and finish is None and not before:
-            raise vol.Invalid("Choose a finish time for Must run.")
+            raise SchedulerValidationError("Choose a finish time for Must run.")
         for field in ("start_automation", "stop_automation"):
             entity = settings[field]
             if entity and (len(entity) > 255 or not re.fullmatch(r"automation\.[a-z0-9_]+", entity)):
-                raise vol.Invalid("Choose a valid automation entity.")
+                raise SchedulerValidationError("Choose a valid automation entity.")
         if enabled and not settings["start_automation"]:
-            raise vol.Invalid("Choose a start automation.")
+            raise SchedulerValidationError("Choose a start automation.")
         if settings["stop_automation"] and settings["stop_automation"] == settings["start_automation"]:
-            raise vol.Invalid("Choose a different stop automation.")
+            raise SchedulerValidationError("Choose a different stop automation.")
         return name, settings
 
     async def commit_favourites(self, favourites):
         saved = {"favourites": list(favourites.values())}
         await self.favourite_store.async_save(saved)
         if await self.favourite_store.async_load() != saved:
-            raise HomeAssistantError("Could not verify the saved favourites.")
+            raise SchedulerStorageError("Could not verify the saved favourites. Please try again.")
         self.favourites = favourites
         self.publish_snapshot()
 
@@ -447,10 +486,10 @@ class Scheduler:
             favourites = dict(self.favourites)
             if favourite_id is None:
                 if len(favourites) >= MAX_FAVOURITES:
-                    raise vol.Invalid(f"At most {MAX_FAVOURITES} favourites can be saved.")
+                    raise SchedulerValidationError(f"At most {MAX_FAVOURITES} favourites can be saved.")
                 favourite_id = str(uuid4())
             elif favourite_id not in favourites:
-                raise vol.Invalid("This favourite no longer exists.")
+                raise SchedulerValidationError("This favourite no longer exists.")
             entry = {"id": favourite_id, "name": name, "settings": settings}
             favourites[favourite_id] = entry
             await self.commit_favourites(favourites)
@@ -459,7 +498,7 @@ class Scheduler:
     async def delete_favourite(self, favourite_id):
         async with self.favourite_lock:
             if favourite_id not in self.favourites:
-                raise vol.Invalid("This favourite no longer exists.")
+                raise SchedulerValidationError("This favourite no longer exists.")
             favourites = dict(self.favourites)
             del favourites[favourite_id]
             await self.commit_favourites(favourites)
@@ -492,15 +531,15 @@ class Scheduler:
                     if str(UUID(item["id"])) != item["id"] or item["id"] in ids:
                         raise ValueError
                 except ValueError:
-                    raise vol.Invalid("Invalid or duplicate load ID.") from None
+                    raise SchedulerValidationError("Invalid or duplicate load ID.") from None
                 ids.append(item["id"])
                 existing = jobs.get(item["id"]) or repeats.get(item["id"])
                 if existing is not None:
                     if existing["approval"] == item:
                         continue
-                    raise vol.Invalid("This approval ID is already in use.")
+                    raise SchedulerValidationError("This approval ID is already in use.")
                 if active_count >= MAX_ACTIVE:
-                    raise vol.Invalid(f"At most {MAX_ACTIVE} loads can be active.")
+                    raise SchedulerValidationError(f"At most {MAX_ACTIVE} loads can be active.")
                 self.validate_load(item)
                 if "repeat" in item:
                     self.add_repeat(repeats, item, now)
@@ -519,15 +558,15 @@ class Scheduler:
                 intervals, capacity = self.forecast(earliest, now)
                 args = capacity, self.config["battery_charge_efficiency"], self.config["battery_discharge_efficiency"]
                 if not intervals:
-                    raise vol.Invalid("Wait for an up-to-date forecast before saving the suggested schedule.")
+                    raise SchedulerValidationError("Wait for an up-to-date forecast before saving the suggested schedule.")
                 if any(not must_run(job) and not covers_window(intervals, job["start"], job["end"])
                        for job in proposed):
-                    raise vol.Invalid("The forecast or approved runs no longer support this schedule. Review the suggested times.")
+                    raise SchedulerValidationError("The forecast or approved runs no longer support this schedule. Review the suggested times.")
                 result = await self.hass.async_add_executor_job(
                     replay, intervals, [*reserved, *proposed], *args, None, True,
                 )
                 if result is None:
-                    raise vol.Invalid("The forecast or approved runs no longer support this schedule. Review the suggested times.")
+                    raise SchedulerValidationError("The forecast or approved runs no longer support this schedule. Review the suggested times.")
                 for job in proposed:
                     jobs[job["id"]]["indicative"] = indicative_window(intervals, job["start"], job["end"])
                     if must_run(job):
@@ -545,21 +584,21 @@ class Scheduler:
         search = item.get("search")
         if item["policy"] == "search":
             if search is None or item["timing"] != "flexible" or "repeat" in item:
-                raise vol.Invalid("Future-day search requires a flexible, one-off load.")
+                raise SchedulerValidationError("Future-day search requires a flexible, one-off load.")
             length = window_minutes(search.get("not_before"), search["finish_by"])
             if length is None or length * 60 < item["duration"]:
-                raise vol.Invalid("Choose a daily finish time that leaves enough time to run.")
+                raise SchedulerValidationError("Choose a daily finish time that leaves enough time to run.")
             if item.get("start") is not None or "deadline" in item or "earliest" in item or "not_before" in item:
-                raise vol.Invalid("A future-day search uses a daily finish time.")
+                raise SchedulerValidationError("A future-day search uses a daily finish time.")
         elif search is not None:
-            raise vol.Invalid("Choose Keep looking on future days to set a search period.")
+            raise SchedulerValidationError("Choose Keep looking on future days to set a search period.")
         if item["duration"] % 60:
-            raise vol.Invalid(f"{name} needs a whole-minute duration.")
+            raise SchedulerValidationError(f"{name} needs a whole-minute duration.")
         if not self.automation_selectable(item["start_automation"]):
-            raise vol.Invalid(f"Choose an available start automation for {name}.")
+            raise SchedulerValidationError(f"Choose an available start automation for {name}.")
         stop = item["stop_automation"]
         if stop and (stop == item["start_automation"] or not self.automation_selectable(stop)):
-            raise vol.Invalid(f"Choose a different available stop automation for {name}.")
+            raise SchedulerValidationError(f"Choose a different available stop automation for {name}.")
 
     def validate_deadline(self, item, now):
         deadline = item.get("deadline")
@@ -571,9 +610,9 @@ class Scheduler:
                     or earliest % 60 or deadline - earliest > 90000
                     or datetime.fromtimestamp(earliest, self.schedule_zone()).strftime("%H:%M") != before
                     or deadline - max(now, earliest) < item["duration"]):
-                raise vol.Invalid("The permitted operating window is invalid or too short for this workload.")
+                raise SchedulerValidationError("The permitted operating window is invalid or too short for this workload.")
         if deadline is None or not now < deadline <= now + MAX_FORECAST_SECONDS or deadline - item["duration"] <= now:
-            raise vol.Invalid(f"{item['name']} needs a future finish time with enough time to run.")
+            raise SchedulerValidationError(f"{item['name']} needs a future finish time with enough time to run.")
 
     def search_windows(self, job, now, horizon=None):
         zone = self.schedule_zone()
@@ -614,7 +653,7 @@ class Scheduler:
         job = dict(item, search_from=search_from)
         window = self.search_window(job, now)
         if window is None:
-            raise vol.Invalid("The search period has ended. Choose a longer search period.")
+            raise SchedulerValidationError("The search period has ended. Choose a longer search period.")
         day, earliest, deadline = window
         return dict(job, search_from=search_from or day, earliest=earliest, deadline=deadline)
 
@@ -627,15 +666,15 @@ class Scheduler:
         name = item["name"]
         start, deadline, duration = item.get("start"), item["deadline"], item["duration"]
         if start is None and item["timing"] != "flexible":
-            raise vol.Invalid(f"{name} needs a suggested start time.")
+            raise SchedulerValidationError(f"{name} needs a suggested start time.")
         if start is not None and (start <= now or start < item.get("earliest", start) or start + duration > deadline):
-            raise vol.Invalid(f"The suggested start for {name} has expired. Review the refreshed times.")
+            raise SchedulerValidationError(f"The suggested start for {name} has expired. Review the refreshed times.")
         if start is None and item["policy"] == "must":
             start = deadline - duration
         if start is not None:
             window = dict(item, start=start, end=start + duration)
             if overlaps(window, self.approved_windows(jobs)):
-                raise vol.Invalid(f"{name} overlaps another approved run using the same automation.")
+                raise SchedulerValidationError(f"{name} overlaps another approved run using the same automation.")
         return dict(
             item, approval=approval, created=created, start=start, stop_at=None,
             actual_start=None, status="scheduled" if item.get("start") is not None else "delayed",
@@ -645,24 +684,24 @@ class Scheduler:
     def validate_edit(self, item, now):
         original = self.jobs.get(item["id"])
         if original is None or original["status"] not in PENDING:
-            raise vol.Invalid("Only a scheduled or delayed run can be edited.")
+            raise SchedulerValidationError("Only a scheduled or delayed run can be edited.")
         if "repeat" in item:
-            raise vol.Invalid("Edit changes one run at a time.")
+            raise SchedulerValidationError("Edit changes one run at a time.")
         self.validate_load(item)
         if item["policy"] == "search":
             if original.get("repeat_id"):
-                raise vol.Invalid("Future-day search requires a flexible, one-off load.")
+                raise SchedulerValidationError("Future-day search requires a flexible, one-off load.")
             return original
         self.validate_deadline(item, now)
         zone = self.schedule_zone()
         run_date = datetime.fromtimestamp(original["deadline"], zone).date()
         if datetime.fromtimestamp(item["deadline"], zone).date() != run_date:
-            raise vol.Invalid("The edited finish time must be on the original finish date.")
+            raise SchedulerValidationError("The edited finish time must be on the original finish date.")
         if original.get("repeat_id") and item.get("not_before") and datetime.fromtimestamp(
                 item["earliest"], zone).date().isoformat() != original["run_date"]:
-            raise vol.Invalid("The edited opening time must be on the original occurrence day.")
+            raise SchedulerValidationError("The edited opening time must be on the original occurrence day.")
         if original.get("repeat_id") and now >= original["deadline"]:
-            raise vol.Invalid("The edited occurrence must fit on its original day.")
+            raise SchedulerValidationError("The edited occurrence must fit on its original day.")
         return original
 
     def edit_forecast(self, item, now):
@@ -768,20 +807,20 @@ class Scheduler:
             if review is not None:
                 preview = await self.make_edit_preview(item, original, now)
                 if preview["review"] != review:
-                    raise vol.Invalid("The forecast or schedule changed. Review the updated impact before saving.")
+                    raise SchedulerValidationError("The forecast or schedule changed. Review the updated impact before saving.")
                 if not preview["can_save"]:
-                    raise vol.Invalid(preview["message"] or "No changes to save.")
+                    raise SchedulerValidationError(preview["message"] or "No changes to save.")
                 planned_start = preview["proposed"]["start"]
                 warning = preview["proposed"]["warning"]
             elif item["timing"] == "fixed" or must_run(item):
                 intervals, reserved, args = self.edit_forecast(item, now)
                 if not intervals:
-                    raise vol.Invalid("Wait for an up-to-date forecast before saving this run.")
+                    raise SchedulerValidationError("Wait for an up-to-date forecast before saving this run.")
                 estimate = await self.estimate_edit_schedule(item, intervals, reserved, args)
                 planned_start = estimate["start"]
                 warning = estimate["warning"]
                 if planned_start is None or estimate["outcome"] in ("blocked", "conflict"):
-                    raise vol.Invalid(warning or "No available window fits before the finish time with these settings.")
+                    raise SchedulerValidationError(warning or "No available window fits before the finish time with these settings.")
 
             jobs = deepcopy(self.jobs)
             del jobs[item["id"]]
@@ -801,7 +840,7 @@ class Scheduler:
             jobs = deepcopy(self.jobs)
             job = jobs.get(job_id)
             if job is None or (job["status"] not in PENDING and job["status"] != "running"):
-                raise vol.Invalid("Only a pending or running load can be cancelled.")
+                raise SchedulerValidationError("Only a pending or running load can be cancelled.")
             if job["status"] == "running":
                 job.update(cancel_requested=True, stop_at=time())
                 if job["stop_automation"]:
@@ -832,7 +871,7 @@ class Scheduler:
         async with self.lock:
             job = self.jobs.get(job_id)
             if job is None or self.unskip_until(job, self.repeats, time()) is None:
-                raise vol.Invalid("This run can no longer be restored for today.")
+                raise SchedulerValidationError("This run can no longer be restored for today.")
             jobs = deepcopy(self.jobs)
             if job["timing"] == "fixed" and job["approval"]["start"] is not None:
                 jobs[job_id].update(status="scheduled", start=job["approval"]["start"], note="")
@@ -854,7 +893,7 @@ class Scheduler:
     async def cancel_repeat(self, repeat_id):
         async with self.lock:
             if repeat_id not in self.repeats:
-                raise vol.Invalid("This repeated schedule is no longer active.")
+                raise SchedulerValidationError("This repeated schedule is no longer active.")
             repeats = dict(self.repeats)
             del repeats[repeat_id]
             jobs = deepcopy(self.jobs)
@@ -872,10 +911,10 @@ class Scheduler:
         name = item["name"]
         days = repeat["days"]
         if not days or len(set(days)) != len(days) or any(type(day) is not int or not 0 <= day <= 6 for day in days):
-            raise vol.Invalid(f"Choose distinct weekdays for {name}.")
+            raise SchedulerValidationError(f"Choose distinct weekdays for {name}.")
         length = window_minutes(repeat.get("not_before"), repeat["finish_by"])
         if length is None or length * 60 < item["duration"]:
-            raise vol.Invalid(f"{name} needs enough time to finish on each selected day.")
+            raise SchedulerValidationError(f"{name} needs enough time to finish on each selected day.")
         repeats[item["id"]] = dict(
             id=item["id"], approval=deepcopy(item), created=now,
             approved_on=datetime.fromtimestamp(now, self.schedule_zone()).date().isoformat(), last_date=None,
@@ -926,7 +965,7 @@ class Scheduler:
         async with self.lock:
             jobs = deepcopy(self.jobs)
             if job_id not in jobs or jobs[job_id]["status"] != "stop_failed":
-                raise vol.Invalid("This load has no failed stop to retry.")
+                raise SchedulerValidationError("This load has no failed stop to retry.")
             jobs[job_id].update(status="running", stop_at=time())
             await self.commit(jobs)
             self.wake.set()
