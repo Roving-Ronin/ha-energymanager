@@ -555,17 +555,19 @@ function futureSearchWindows(rule, timeZone, now, duration, horizon) {
   return windows;
 }
 
-function dailyNotBeforeWindows(before, timeZone, now, duration, deadline) {
-  if (!Number.isFinite(deadline) || !Number.isFinite(duration) || duration <= 0 || clockMinutes(before) === null) return [];
+function dailyOperatingWindows(before, finish, timeZone, now, duration, deadline) {
+  before = before || "00:00";
+  const overnight = !finish || clockMinutes(finish) < clockMinutes(before);
+  if (!Number.isFinite(deadline) || !Number.isFinite(duration) || duration <= 0 || clockMinutes(before) === null || (finish && clockMinutes(finish) === null)) return [];
   const today = localDateTime(now, timeZone).slice(0, 10);
   const windows = [];
-  for (let offset = 0; offset <= 4; offset++) {
+  for (let offset = finish && overnight ? -1 : 0; offset <= 4; offset++) {
     const day = shiftDate(today, offset);
     const opening = parseDeadline(before, timeZone, now, day, true);
-    const midnight = parseDeadline("00:00", timeZone, now, shiftDate(day, 1), true);
-    if (opening === null || midnight === null) continue;
+    const end = parseDeadline(finish || "00:00", timeZone, now, shiftDate(day, overnight ? 1 : 0), true);
+    if (opening === null || end === null) continue;
     if (opening >= deadline) break;
-    const closing = Math.min(midnight, deadline);
+    const closing = Math.min(end, deadline);
     if (closing - Math.max(now, opening) >= duration) windows.push([opening, closing]);
   }
   return windows;
@@ -917,7 +919,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
           <h4>Timing and automation settings</h4>
           <ul>
             <li><strong>Finish by</strong> is the latest time the run should end. Repeats and flexible <strong>Must run</strong>
-              loads require it unless a once-off load uses Not before. For a new once-off run with a finish time, the card uses the next suitable occurrence of that local time.</li>
+              loads require it unless a once-off load uses Not before. For a new once-off run, Finish by applies on each day of the available forecast.</li>
             <li><strong>Start automation</strong> is required. <strong>Stop automation</strong> runs after the duration.
               Leave it blank when the appliance finishes on its own.</li>
             <li><strong>Fixed</strong> keeps the first suitable start the scheduler selects for that occurrence.
@@ -935,8 +937,8 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
               The scheduler chooses a start that fits before <strong>Finish by</strong> on each selected day.</li>
             <li><strong>Not before (optional)</strong> restricts when a load can start, including Must run fallbacks.
               If Finish by is earlier, the window runs overnight; selected weekdays refer to the day the window opens.
-              For a once-off load with only Not before set, the scheduler searches every day in the available forecast,
-              using the permitted hours from Not before until midnight on each day.
+              For a once-off load, both time restrictions apply on each day of the available forecast.
+              Without Finish by, the permitted window ends at midnight; without Not before, it opens at midnight.
               Repeated loads and future-day searches still require a finish time.</li>
           </ul>
           <p><strong>Example</strong> To run a pool pump for four hours on selected days, set the duration to 240 minutes and
@@ -1076,7 +1078,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       row.querySelector(".automation-options").hidden = false;
       row.querySelector(".deadline-label").textContent = job.daily_not_before ? "Finish by (optional)" : "Finish by";
       input("not_before").value = job.search?.not_before ?? job.not_before ?? "";
-      input("deadline").value = job.search?.finish_by ?? (job.daily_not_before ? "" : localDateTime(job.deadline * 1000, timeZone).slice(11));
+      input("deadline").value = job.search?.finish_by ?? (job.daily_not_before ? job.daily_finish_by || "" : localDateTime(job.deadline * 1000, timeZone).slice(11));
       if (job.search) input("search_days").value = job.search.days ?? "unlimited";
       input("minutes").value = job.duration / 60;
       this._populateAutomations(row);
@@ -1192,7 +1194,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
   _useCompletedRun(job) {
     if (this._editing || this._saving || this._favouriteSaving) return;
     const timeZone = this._hass.config?.time_zone || undefined;
-    const finish = job.search?.finish_by ?? (job.daily_not_before || job.deadline == null ? "" : localDateTime(job.deadline * 1000, timeZone).slice(11));
+    const finish = job.search?.finish_by ?? (job.daily_not_before ? job.daily_finish_by || "" : job.deadline == null ? "" : localDateTime(job.deadline * 1000, timeZone).slice(11));
     const settings = {
       name: job.name, power: job.power, minutes: job.duration / 60, deadline: finish, not_before: job.search?.not_before ?? job.not_before ?? "",
       source: job.source, enabled: true, timing: job.timing, policy: job.policy, cadence: "once",
@@ -1368,18 +1370,18 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       } : null;
       const edit = this._editing?.job;
       const finishDate = edit ? localDateTime(edit.deadline * 1000, timeZone).slice(0, 10) : null;
-      const dailyNotBefore = Boolean(before && !deadlineValue && !repeated && !search && !edit?.repeat_id);
-      const window = before && deadlineValue && !repeated && !search ? operatingWindow(before, deadlineValue, timeZone, now, minutes * minute, finishDate) : null;
+      const dailyNotBefore = Boolean((before || deadlineValue) && !repeated && !search && !edit?.repeat_id);
+      const window = before && deadlineValue && !dailyNotBefore && !repeated && !search ? operatingWindow(before, deadlineValue, timeZone, now, minutes * minute, finishDate) : null;
       const limit = edit ? edit.deadline * 1000 : horizon === null ? null : Math.min(horizon, now + 72 * hour);
-      const dailyWindows = dailyNotBefore ? dailyNotBeforeWindows(before, timeZone, now, minutes * minute, limit) : null;
+      const dailyWindows = dailyNotBefore ? dailyOperatingWindows(before, deadlineValue, timeZone, now, minutes * minute, limit) : null;
       const deadline = dailyNotBefore ? dailyWindows.length ? limit : null : before && !repeated && !search ? window?.deadline ?? null :
-        !repeated && !search && deadlineValue ? parseDeadline(deadlineValue, timeZone, now, finishDate) : null;
+        !repeated && !search && deadlineValue ? parseDeadline(deadlineValue, timeZone, now, finishDate) : edit && !repeated && !search && !edit.repeat_id ? limit : null;
       let problem = "";
       if (!(power >= 0.1) || !Number.isSafeInteger(minutes) || minutes < 1) {
         problem = "Enter a power and a whole-minute duration.";
       } else if (before && clockMinutes(before) === null) {
         problem = "Choose a valid not-before time.";
-      } else if (before && deadlineValue && windowMinutes(before, deadlineValue) < minutes) {
+      } else if (deadlineValue && windowMinutes(before, deadlineValue) < minutes) {
         problem = "The permitted operating window is shorter than the workload duration.";
       } else if (dailyNotBefore && limit !== null && !dailyWindows.length) {
         problem = "No permitted operating window can fit this workload. Adjust the duration or times.";
@@ -1405,7 +1407,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       return {
         id: Number(row.dataset.id), name: value("name").trim() || "Load " + (index + 1),
         power, duration: minutes * minute, deadline, not_before: before, earliest: window?.earliest ?? null,
-        daily_not_before: dailyNotBefore, ...(dailyNotBefore ? { searchWindows: dailyWindows } : {}),
+        daily_not_before: dailyNotBefore, ...(dailyNotBefore ? { daily_finish_by: deadlineValue, searchWindows: dailyWindows } : {}),
         source: value("source"),
         enabled, timing, repeat, policy, search,
         start_automation: value("start_automation"),
@@ -1589,7 +1591,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
     rows.replaceChildren();
     for (const [label, format] of [
       ["Not before", booking => booking.not_before || "—"],
-      ["Finish by", booking => booking.search ? booking.search.finish_by + " each day" : booking.daily_not_before ? "Forecast through " + time.format(booking.deadline * 1000) : time.format(booking.deadline * 1000)],
+      ["Finish by", booking => booking.search ? booking.search.finish_by + " each day" : booking.daily_not_before ? (booking.daily_finish_by ? booking.daily_finish_by + " each day · " : "") + "Forecast through " + time.format(booking.deadline * 1000) : time.format(booking.deadline * 1000)],
       ["Power source preference", booking => source.get(booking.source)],
       ["Timing", booking => booking.timing === "fixed" ? "Fixed" : "Flexible"],
       ["If the forecast changes", booking => policies[booking.policy]],
@@ -1649,7 +1651,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
         "Connecting to the Home Assistant load scheduler.");
     } else {
       if (enabled.some(row => row.not_before) && !backend.supports_not_before) issues.push("Update and restart the Home Assistant scheduler to use Not before.");
-      if (enabled.some(row => row.daily_not_before) && !backend.supports_daily_not_before) issues.push("Update and restart the Home Assistant scheduler to use Not before across the forecast.");
+      if (enabled.some(row => row.daily_not_before) && !backend.supports_daily_operating_windows) issues.push("Update and restart the Home Assistant scheduler to use daily operating windows across the forecast.");
       if (!backend.automation_exclusions) issues.push("Update the Home Assistant load scheduler.");
       if (enabled.some(mustRun) && !backend.supports_must_run_fallback) {
         issues.push("Update and restart the Home Assistant scheduler to use the new Must run behaviour.");
@@ -1720,7 +1722,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
           data: {
             name: row.name, power: row.power, duration: row.duration / 1000,
             source: row.source, timing: row.timing, policy: row.policy, start: start === null ? null : Math.floor(start / 1000),
-            deadline: Math.floor(deadline / 1000), ...(row.daily_not_before ? { not_before: row.not_before, daily_not_before: true } :
+            deadline: Math.floor(deadline / 1000), ...(row.daily_not_before ? { ...(row.not_before ? { not_before: row.not_before } : {}), ...(row.daily_finish_by ? { daily_finish_by: row.daily_finish_by } : {}), daily_not_before: true } :
               row.not_before ? { not_before: row.not_before, earliest: Math.floor(row.earliest / 1000) } : {}), start_automation: row.start_automation, stop_automation: row.stop_automation,
           },
         });
@@ -1897,6 +1899,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
           job.note;
       }
       if (job.not_before || job.search?.not_before) time.textContent += " · Not before " + (job.not_before || job.search.not_before);
+      if (job.daily_finish_by) time.textContent += " · Finish by " + job.daily_finish_by;
       if (job.indicative && ["scheduled", "delayed"].includes(job.status)) {
         note.textContent = [note.textContent, "Indicative forecast — re-evaluated before starting."].filter(Boolean).join(" ");
       }
