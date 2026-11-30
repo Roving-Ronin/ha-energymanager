@@ -555,20 +555,23 @@ function futureSearchWindows(rule, timeZone, now, duration, horizon) {
   return windows;
 }
 
-function dailyOperatingWindows(before, finish, timeZone, now, duration, deadline) {
+function dailyOperatingWindows(before, finish, timeZone, now, duration, deadline, todayOnly = false) {
   before = before || "00:00";
   const overnight = !finish || clockMinutes(finish) < clockMinutes(before);
   if (!Number.isFinite(deadline) || !Number.isFinite(duration) || duration <= 0 || clockMinutes(before) === null || (finish && clockMinutes(finish) === null)) return [];
   const today = localDateTime(now, timeZone).slice(0, 10);
   const windows = [];
-  for (let offset = finish && overnight ? -1 : 0; offset <= 4; offset++) {
+  for (let offset = finish && overnight ? -1 : 0; offset <= (todayOnly ? 0 : 4); offset++) {
     const day = shiftDate(today, offset);
     const opening = parseDeadline(before, timeZone, now, day, true);
     const end = parseDeadline(finish || "00:00", timeZone, now, shiftDate(day, overnight ? 1 : 0), true);
     if (opening === null || end === null) continue;
     if (opening >= deadline) break;
     const closing = Math.min(end, deadline);
-    if (closing - Math.max(now, opening) >= duration) windows.push([opening, closing]);
+    if (closing - Math.max(now, opening) >= duration) {
+      windows.push([opening, closing]);
+      if (todayOnly) break;
+    }
   }
   return windows;
 }
@@ -937,7 +940,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
               The scheduler chooses a start that fits before <strong>Finish by</strong> on each selected day.</li>
             <li><strong>Not before (optional)</strong> restricts when a load can start, including Must run fallbacks.
               If Finish by is earlier, the window runs overnight; selected weekdays refer to the day the window opens.
-              For a once-off load, both time restrictions apply on each day of the available forecast.
+              For a once-off Must run, the operating window is limited to today (including overnight). Other once-off loads can use each day of the available forecast.
               Without Finish by, the permitted window ends at midnight; without Not before, it opens at midnight.
               Repeated loads and future-day searches still require a finish time.</li>
           </ul>
@@ -1370,11 +1373,12 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       } : null;
       const edit = this._editing?.job;
       const finishDate = edit ? localDateTime(edit.deadline * 1000, timeZone).slice(0, 10) : null;
-      const dailyNotBefore = Boolean((before || deadlineValue) && !repeated && !search && !edit?.repeat_id);
+      const dailyNotBefore = Boolean((before || deadlineValue || (policy === "must" && timing === "fixed")) && !repeated && !search && !edit?.repeat_id);
       const window = before && deadlineValue && !dailyNotBefore && !repeated && !search ? operatingWindow(before, deadlineValue, timeZone, now, minutes * minute, finishDate) : null;
-      const limit = edit ? edit.deadline * 1000 : horizon === null ? null : Math.min(horizon, now + 72 * hour);
-      const dailyWindows = dailyNotBefore ? dailyOperatingWindows(before, deadlineValue, timeZone, now, minutes * minute, limit) : null;
-      const deadline = dailyNotBefore ? dailyWindows.length ? limit : null : before && !repeated && !search ? window?.deadline ?? null :
+      const todayOnly = dailyNotBefore && policy === "must";
+      const limit = todayOnly ? now + 72 * hour : edit ? edit.deadline * 1000 : horizon === null ? null : Math.min(horizon, now + 72 * hour);
+      const dailyWindows = dailyNotBefore ? dailyOperatingWindows(before, deadlineValue, timeZone, now, minutes * minute, limit, todayOnly) : null;
+      const deadline = dailyNotBefore ? dailyWindows.length ? todayOnly ? dailyWindows[0][1] : limit : null : before && !repeated && !search ? window?.deadline ?? null :
         !repeated && !search && deadlineValue ? parseDeadline(deadlineValue, timeZone, now, finishDate) : edit && !repeated && !search && !edit.repeat_id ? limit : null;
       let problem = "";
       if (!(power >= 0.1) || !Number.isSafeInteger(minutes) || minutes < 1) {
@@ -1384,7 +1388,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       } else if (deadlineValue && windowMinutes(before, deadlineValue) < minutes) {
         problem = "The permitted operating window is shorter than the workload duration.";
       } else if (dailyNotBefore && limit !== null && !dailyWindows.length) {
-        problem = "No permitted operating window can fit this workload. Adjust the duration or times.";
+        problem = todayOnly ? "Not enough time to finish Must run today. Adjust the duration or finish time." : "No permitted operating window can fit this workload. Adjust the duration or times.";
       } else if (before && !dailyNotBefore && !repeated && !search && !window) {
         problem = "No permitted operating window can fit this workload. Adjust the duration or times.";
       } else if (search) {
@@ -1653,7 +1657,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       if (enabled.some(row => row.not_before) && !backend.supports_not_before) issues.push("Update and restart the Home Assistant scheduler to use Not before.");
       if (enabled.some(row => row.daily_not_before) && !backend.supports_daily_operating_windows) issues.push("Update and restart the Home Assistant scheduler to use daily operating windows across the forecast.");
       if (!backend.automation_exclusions) issues.push("Update the Home Assistant load scheduler.");
-      if (enabled.some(mustRun) && !backend.supports_must_run_fallback) {
+      if (enabled.some(mustRun) && (!backend.supports_must_run_fallback || !backend.supports_must_run_today)) {
         issues.push("Update and restart the Home Assistant scheduler to use the new Must run behaviour.");
       }
       const config = backend.config;
@@ -1769,10 +1773,10 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
         this._endEdit("Run updated.");
         return;
       }
-      await this._hass.callWS({ type: schedulerDomain + "/approve", jobs: drafts.map(draft => draft.data) });
+      const result = await this._hass.callWS({ type: schedulerDomain + "/approve", jobs: drafts.map(draft => draft.data) });
       for (const draft of drafts) draft.row.remove();
-      this._actionStatus(drafts.some(draft => draft.data.repeat) ? "Schedule saved." :
-        drafts.length === 1 ? "Load scheduled." : drafts.length + " loads scheduled.");
+      this._actionStatus([drafts.some(draft => draft.data.repeat) ? "Schedule saved." :
+        drafts.length === 1 ? "Load scheduled." : drafts.length + " loads scheduled.", ...(result?.notices ?? [])].join(" "));
     } catch (error) {
       const message = schedulerErrorMessage(error, "Could not save the schedule.")
         .replace("The forecast or approved runs no longer support this schedule.", "The forecast or other scheduled loads no longer allow these times.")
@@ -1849,6 +1853,11 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       detail.textContent = days + " · " +
         (rule.not_before ? "Not before " + rule.not_before + " · " : "") + "Finish by " + rule.finish_by + " · " + entry.approval.duration / 60 + " min";
       summary.append(title, detail);
+      if (entry.first_run_notice && entry.first_run_date > localDateTime(Date.now(), this._hass.config?.time_zone || undefined).slice(0, 10)) {
+        const notice = document.createElement("small");
+        notice.textContent = entry.first_run_notice;
+        summary.append(notice);
+      }
       item.append(summary);
       if (admin) {
         item.append(this._runButton("Cancel repeat", "cancel_repeat", entry, "Repeated schedule cancelled.", entry.approval.name));
