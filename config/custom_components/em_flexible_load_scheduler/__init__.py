@@ -186,8 +186,10 @@ def ws_subscribe(hass, connection, msg):
 @websocket_api.async_response
 @handle_scheduler_errors
 async def ws_approve(hass, connection, msg):
-    ids = await hass.data[DOMAIN].approve(msg["jobs"])
-    connection.send_result(msg["id"], {"ids": ids})
+    scheduler = hass.data[DOMAIN]
+    ids = await scheduler.approve(msg["jobs"])
+    notices = [scheduler.repeats[job_id].get("first_run_notice") for job_id in ids if job_id in scheduler.repeats]
+    connection.send_result(msg["id"], {"ids": ids, "notices": [notice for notice in notices if notice]})
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/cancel", vol.Required("job_id"): str})
@@ -397,6 +399,7 @@ class Scheduler:
             "supports_not_before": True,
             "supports_daily_not_before": True,
             "supports_daily_operating_windows": True,
+            "supports_must_run_today": True,
             "max_favourites": MAX_FAVOURITES,
             "favourites": deepcopy(sorted(self.favourites.values(),
                                          key=lambda entry: (entry["name"].casefold(), entry["id"]))),
@@ -608,17 +611,34 @@ class Scheduler:
         if stop and (stop == item["start_automation"] or not self.automation_selectable(stop)):
             raise SchedulerValidationError(f"Choose a different available stop automation for {name}.")
 
+    def must_run_window(self, job, anchor):
+        zone = self.schedule_zone()
+        today = datetime.fromtimestamp(anchor, zone).date()
+        before = job.get("not_before") or "00:00"
+        finish = job.get("daily_finish_by")
+        overnight = bool(finish and read_clock(finish) < read_clock(before))
+        for day in ([today - timedelta(days=1), today] if overnight else [today]):
+            opening = local_timestamp(day, before, zone)
+            closing = local_timestamp(day + timedelta(days=int(overnight or not finish)), finish or "00:00", zone)
+            if opening is not None and closing is not None and closing - max(anchor, opening) >= job["duration"]:
+                return int(opening), int(closing)
+        return None
+
     def validate_deadline(self, item, now):
         deadline = item.get("deadline")
         earliest = item.get("earliest")
         before = item.get("not_before")
         if item.get("daily_not_before"):
             finish = item.get("daily_finish_by")
-            if (not (before or finish) or (before and read_clock(before) is None)
+            if ((not (before or finish) and not (must_run(item) and item["timing"] == "fixed")) or (before and read_clock(before) is None)
                     or (finish and read_clock(finish) is None) or earliest is not None or deadline is None
                     or not now < deadline <= now + MAX_FORECAST_SECONDS
                     or not self.daily_not_before_windows(item, now)):
                 raise SchedulerValidationError("No permitted operating window can fit this workload. Adjust the duration or times.")
+            if must_run(item):
+                window = self.must_run_window(item, now)
+                if window is None or deadline > window[1]:
+                    raise SchedulerValidationError("Must run needs enough time to finish in today's operating window.")
         elif before is not None or earliest is not None:
             if (not before or read_clock(before) is None or type(earliest) is not int
                     or deadline is None or not now - 90000 <= earliest <= now + MAX_FORECAST_SECONDS
@@ -731,6 +751,7 @@ class Scheduler:
             item, approval=approval, created=created, start=start, stop_at=None,
             actual_start=None, status="scheduled" if item.get("start") is not None else "delayed",
             note="", start_failed=False, indicative=False,
+            **({"must_run_anchor": now} if must_run(item) and item.get("daily_not_before") else {}),
         )
 
     def validate_edit(self, item, now):
@@ -747,7 +768,7 @@ class Scheduler:
         self.validate_deadline(item, now)
         zone = self.schedule_zone()
         run_date = datetime.fromtimestamp(original["deadline"], zone).date()
-        if datetime.fromtimestamp(item["deadline"], zone).date() != run_date:
+        if not (must_run(item) and item.get("daily_not_before") and not original.get("repeat_id")) and datetime.fromtimestamp(item["deadline"], zone).date() != run_date:
             raise SchedulerValidationError("The edited finish time must be on the original finish date.")
         if original.get("repeat_id") and item.get("daily_not_before"):
             raise SchedulerValidationError("Choose a finish time for this repeated run.")
@@ -971,9 +992,19 @@ class Scheduler:
         length = window_minutes(repeat.get("not_before"), repeat["finish_by"])
         if length is None or length * 60 < item["duration"]:
             raise SchedulerValidationError(f"{name} needs enough time to finish on each selected day.")
+        zone = self.schedule_zone()
+        today = datetime.fromtimestamp(now, zone).date()
+        opening, closing = daily_window(today, repeat, zone)
+        notice = ""
+        if today.weekday() in days and opening is not None and closing is not None and closing - max(now, opening) < item["duration"]:
+            next_day = next(today + timedelta(days=offset) for offset in range(1, 8)
+                            if (today + timedelta(days=offset)).weekday() in days)
+            when = "tomorrow" if next_day == today + timedelta(days=1) else next_day.strftime("%A %d %B")
+            notice = f"{name}: Scheduled from {when} because there is not enough time to finish today."
         repeats[item["id"]] = dict(
             id=item["id"], approval=deepcopy(item), created=now,
-            approved_on=datetime.fromtimestamp(now, self.schedule_zone()).date().isoformat(), last_date=None,
+            approved_on=today.isoformat(), last_date=None,
+            **({"first_run_notice": notice, "first_run_date": next_day.isoformat()} if notice else {}),
         )
 
     def create_daily_runs(self, jobs, repeats, now):
@@ -1131,6 +1162,18 @@ class Scheduler:
                 _, earliest, deadline = window
                 job.update(earliest=earliest, deadline=deadline)
         for job in pending:
+            if must_run(job) and job.get("daily_not_before") and not job.get("repeat_id"):
+                anchor = job.get("must_run_anchor", job["created"])
+                window = self.must_run_window(job, anchor)
+                if window is None:
+                    job.update(status="failed", start=None, note="Not enough time remained in the original Must run operating window.")
+                    continue
+                job["deadline"] = min(job["deadline"], window[1])
+                if job.get("start") is not None and not self.daily_window_allows(job, job["start"]):
+                    if job["timing"] == "fixed":
+                        job.update(status="failed", note="The fixed start is outside the original Must run operating window.")
+                        continue
+                    job["start"] = None
             if job["status"] in PENDING and job.get("daily_not_before") and job["timing"] != "fixed" and self.latest_start(job, now, 10) is None:
                 job.update(status="failed" if must_run(job) else "skipped", note="No suitable window was available by the deadline.")
         pending = [job for job in pending if job["status"] in PENDING]
