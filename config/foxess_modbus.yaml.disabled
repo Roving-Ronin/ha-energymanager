@@ -1,2 +1,6 @@
 # foxess_modbus.yaml - not required
 # May be required in future updates
+- name: "foxess_inverter"
+  type: tcp
+  host: 127.0.0.1
+  port: 502
