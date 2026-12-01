@@ -165,7 +165,7 @@
       "new_in_version": "2.0.0"
     },
     "modbus/modbus_2.yaml": {
-      "action": "replace",
+      "action": "create",
       "description": "Template modbus file",
       "backup_current": true,
       "new_in_version": "1.2.0"
