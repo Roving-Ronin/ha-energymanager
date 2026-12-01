@@ -2273,7 +2273,7 @@
   - type: conditional
     conditions:
     - entity: input_select.inverter_brand
-      state_not: ""
+      state_not: "fox_ess"
     row:
       entity: sensor.inverter_serial
       name: Serial Number
@@ -3304,7 +3304,7 @@
     - type: conditional
       conditions:
         - entity: input_select.inverter_brand
-          state_not: ""
+          state_not: "fox_ess"
       row:
         entity: sensor.inverter_serial
         name: Serial Number
