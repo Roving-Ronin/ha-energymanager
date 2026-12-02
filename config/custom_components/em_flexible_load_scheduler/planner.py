@@ -83,6 +83,10 @@ def read_forecast(plan, earliest, now, max_age, capacity):
         forced = raw.get("mode") == "FORCED_EXPORT" or force_export > 0
         self_consume = (raw.get("mode") == "SELF_CONSUMPTION" and not forced
                         and nonnegative(controls.get("force_charge_kw")) == 0)
+        export_limit = nonnegative(controls.get("export_limit_kw"))
+        recoverable = (max(0, solar - load - charge - headroom)
+                       if self_consume and grid_import <= ROUNDING_KW and discharge <= ROUNDING_KW
+                       and export_limit is not None and grid_export >= export_limit - ROUNDING_KW else 0)
         minimum = nonnegative(constraints.get("min_soc_pct"))
         reserve = nonnegative(controls.get("soc_reserve_pct"))
         start_soc = nonnegative(inputs.get("soc_pct_start"))
@@ -95,7 +99,7 @@ def read_forecast(plan, earliest, now, max_age, capacity):
         flexible = (min(charge, max(0, solar - load - headroom))
                     if self_consume and grid_import <= ROUNDING_KW and discharge <= ROUNDING_KW else 0)
         rows.append(dict(
-            start=start, end=start + minutes * 60, headroom=headroom, flexible=flexible,
+            start=start, end=start + minutes * 60, headroom=headroom + recoverable, flexible=flexible, recoverable=recoverable,
             indicative=("extended_forecast" in (raw.get("drivers") or []) or
                         (extended_start is not None and start >= extended_start)),
             charge=charge, discharge=discharge, grid_import=grid_import, grid_export=grid_export,
@@ -204,6 +208,7 @@ def replay(intervals, jobs, capacity, charge_eff, discharge_eff, report_job=None
             export = min(lost, row["grid_export"] * hours)
             extra_grid = lost - export
             surplus = row["headroom"] * hours
+            free_solar = row.get("recoverable", 0) * hours
             flexible = row["flexible"] * hours if capacity else 0
             diverted_total = 0
             allocations = []
@@ -214,7 +219,7 @@ def replay(intervals, jobs, capacity, charge_eff, discharge_eff, report_job=None
                 demand = job["power"] * hours
                 direct = min(surplus, demand)
                 surplus -= direct
-                can_divert = job["source"] == "priority" or (job.get("reserved") and must_run(job)
+                can_divert = job["source"] in ("priority", "grid") or (job.get("reserved") and must_run(job)
                                                               and job["source"] in ("solar", "battery"))
                 diverted = min(flexible, demand - direct) if can_divert else 0
                 flexible -= diverted
@@ -254,7 +259,9 @@ def replay(intervals, jobs, capacity, charge_eff, discharge_eff, report_job=None
                     mix["grid"] += imported
                 solar += direct + diverted
                 extra_grid += imported
-                export += direct
+                free_used = min(free_solar, direct)
+                free_solar -= free_used
+                export += direct - free_used
             if diverted_total > EPS:
                 deferred = diverted_total * charge_eff
                 deficit += deferred
@@ -264,7 +271,9 @@ def replay(intervals, jobs, capacity, charge_eff, discharge_eff, report_job=None
                 room = max(0, (row["charge_limit"] - row["charge"]) * hours + diverted_total)
                 refill = min(surplus, room, deficit / charge_eff)
                 deficit = max(0, deficit - refill * charge_eff)
-                export += refill
+                free_used = min(free_solar, refill)
+                free_solar -= free_used
+                export += refill - free_used
             protected = min(protected, deficit)
             if (capacity and stop == end and row["charge"] > ROUNDING_KW and row["target"] is not None
                     and row["end_soc"] >= row["target"] - 0.05):
