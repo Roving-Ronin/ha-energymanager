@@ -40,6 +40,27 @@ MAX_FAVOURITES = 20
 HISTORY = 24
 MANUAL_SKIP = "Today's run was skipped manually."
 
+UPCOMING_DEFAULTS = dict.fromkeys((
+    "running", "upcoming", "predictions", "delayed", "warnings", "power", "source",
+    "progress", "remaining", "summary", "navigation", "empty",
+), True)
+UPCOMING_DEFAULTS.update(horizon=72, limit=5)
+
+
+def upcoming_preferences(raw):
+    result = dict(UPCOMING_DEFAULTS)
+    if not isinstance(raw, dict):
+        return result
+    for key, default in UPCOMING_DEFAULTS.items():
+        value = raw.get(key)
+        if type(default) is bool and type(value) is bool:
+            result[key] = value
+        elif key == "horizon" and type(value) is int and value in (24, 48, 72):
+            result[key] = value
+        elif key == "limit" and type(value) is int and value in (0, 3, 5, 10):
+            result[key] = value
+    return result
+
 CONFIG_SCHEMA = vol.Schema({
     DOMAIN: vol.Schema({
         vol.Optional("entity", default="sensor.energy_manager_plan"): cv.entity_id,
@@ -160,7 +181,8 @@ async def async_setup(hass, config):
     await scheduler.restore()
     hass.data[DOMAIN] = scheduler
     for command in (ws_subscribe, ws_approve, ws_cancel, ws_cancel_repeat, ws_retry_stop, ws_unskip, ws_clear_cancelled, ws_clear_completed, ws_clear_skipped, ws_edit, ws_edit_preview,
-                    ws_save_favourite, ws_update_favourite, ws_delete_favourite):
+                    ws_save_favourite, ws_update_favourite, ws_delete_favourite,
+                    ws_upcoming_get, ws_upcoming_save, ws_upcoming_subscribe):
         websocket_api.async_register_command(hass, command)
     if hass.is_running:
         scheduler.start(None)
@@ -176,6 +198,36 @@ def ws_subscribe(hass, connection, msg):
     connection.subscriptions[msg["id"]] = unsubscribe
     connection.send_result(msg["id"])
     connection.send_event(msg["id"], scheduler.snapshot())
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/upcoming_preferences/get"})
+@websocket_api.async_response
+@handle_scheduler_errors
+async def ws_upcoming_get(hass, connection, msg):
+    scheduler = hass.data[DOMAIN]
+    connection.send_result(msg["id"], await scheduler.get_upcoming_preferences(connection.user.id))
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/upcoming_preferences/save",
+    vol.Required("preferences"): dict,
+})
+@websocket_api.async_response
+@handle_scheduler_errors
+async def ws_upcoming_save(hass, connection, msg):
+    scheduler = hass.data[DOMAIN]
+    result = await scheduler.save_upcoming_preferences(connection.user.id, msg["preferences"])
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/upcoming/subscribe"})
+def ws_upcoming_subscribe(hass, connection, msg):
+    scheduler = hass.data[DOMAIN]
+    unsubscribe = scheduler.subscribe(lambda data: connection.send_event(
+        msg["id"], scheduler.upcoming_snapshot(data)))
+    connection.subscriptions[msg["id"]] = unsubscribe
+    connection.send_result(msg["id"])
+    connection.send_event(msg["id"], scheduler.upcoming_snapshot(scheduler.snapshot()))
 
 
 @websocket_api.websocket_command({
@@ -328,6 +380,8 @@ class Scheduler:
         self.favourite_store = Store(hass, 1, "em_flexible_load_favourites", atomic_writes=True)
         self.favourites = {}
         self.favourite_lock = asyncio.Lock()
+        self.upcoming_store = Store(hass, 1, "em_upcoming_loads_preferences", atomic_writes=True)
+        self.upcoming_lock = asyncio.Lock()
         self.jobs = {}
         self.repeats = {}
         self.repeat_predictions = {}
@@ -339,6 +393,39 @@ class Scheduler:
         self.timer = None
         self.worker = None
         self.start_inflight = {}
+
+    async def get_upcoming_preferences(self, user_id):
+        async with self.upcoming_lock:
+            data = await self.upcoming_store.async_load() or {}
+            return upcoming_preferences(data.get("users", {}).get(user_id))
+
+    async def save_upcoming_preferences(self, user_id, raw):
+        async with self.upcoming_lock:
+            data = await self.upcoming_store.async_load() or {}
+            users = dict(data.get("users", {}))
+            current = upcoming_preferences(users.get(user_id))
+            current.update({key: value for key, value in raw.items() if key in UPCOMING_DEFAULTS})
+            result = upcoming_preferences(current)
+            users[user_id] = result
+            saved = {"users": users}
+            await self.upcoming_store.async_save(saved)
+            if await self.upcoming_store.async_load() != saved:
+                raise SchedulerStorageError("Could not verify the saved display preferences.")
+            return result
+
+    @staticmethod
+    def upcoming_snapshot(data):
+        job_fields = ("id", "name", "status", "start", "actual_start", "stop_at", "duration",
+                      "power", "source", "policy", "note", "source_warning", "repeat_id",
+                      "run_date", "deadline", "indicative", "start_failed", "cancel_requested")
+        repeat_fields = ("name", "power", "source", "policy", "duration")
+        return {
+            "jobs": [{key: job.get(key) for key in job_fields} for job in data["jobs"]
+                     if job["status"] in ACTIVE],
+            "repeats": [dict(id=entry["id"], next_run=entry.get("next_run"),
+                             **{key: entry["approval"].get(key) for key in repeat_fields})
+                        for entry in data["repeats"]],
+        }
 
     async def restore(self):
         favourite_data = await self.favourite_store.async_load()
