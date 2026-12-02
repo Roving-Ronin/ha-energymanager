@@ -82,7 +82,7 @@ class EmUpcomingLoadsCard extends HTMLElement {
   }
   setConfig(config) {
     this._config = { ...config };
-    this.shadowRoot.querySelector(".heading").textContent = config.title || "Upcoming Loads";
+    this.shadowRoot.querySelector(".heading").textContent = config.title || "Load Schedule";
     const path = config.scheduler_path || "/energy-scheduler/0";
     this.$("nav").querySelector("a").href = /^\/(?!\/)/.test(path) ? path : "/energy-scheduler/0";
     this._render();
@@ -200,4 +200,4 @@ class EmUpcomingLoadsCard extends HTMLElement {
 }
 if (!customElements.get("em-upcoming-loads-card")) customElements.define("em-upcoming-loads-card", EmUpcomingLoadsCard);
 window.customCards = window.customCards || [];
-if (!window.customCards.some(card => card.type === "em-upcoming-loads-card")) window.customCards.push({ type:"em-upcoming-loads-card", name:"Upcoming Loads", description:"Running, upcoming and predicted Energy Manager workloads." });
+if (!window.customCards.some(card => card.type === "em-upcoming-loads-card")) window.customCards.push({ type:"em-upcoming-loads-card", name:"Load Schedule", description:"Running, upcoming and predicted Energy Manager workloads." });
