@@ -72,6 +72,10 @@ function extractIntervals(timeline, earliest, extendedStart = NaN) {
     const canSelfConsume = row.mode === "SELF_CONSUMPTION" && !forcedExport &&
       nonnegative(controls?.force_charge_kw) === 0;
 
+    const exportLimit = nonnegative(controls?.export_limit_kw);
+    const recoverable = canSelfConsume && gridImport <= forecastRoundingKw && discharge <= forecastRoundingKw &&
+      exportLimit !== null && gridExport >= exportLimit - forecastRoundingKw ?
+      Math.max(0, solar - totalLoad - charge - headroom) : 0;
     const minSoc = nonnegative(constraints?.min_soc_pct);
     const reserve = nonnegative(controls?.soc_reserve_pct);
     const startSoc = nonnegative(inputs?.soc_pct_start);
@@ -83,7 +87,7 @@ function extractIntervals(timeline, earliest, extendedStart = NaN) {
     const flexibleSolarCharge = canSelfConsume && gridImport <= forecastRoundingKw &&
       discharge <= forecastRoundingKw ? Math.min(charge, Math.max(0, solar - totalLoad - headroom)) : 0;
     intervals.push({
-      start, end, headroom, flexibleSolarCharge, charge, discharge, gridImport, gridExport, startSoc, endSoc,
+      start, end, headroom: headroom + recoverable, recoverable, flexibleSolarCharge, charge, discharge, gridImport, gridExport, startSoc, endSoc,
       indicative: row.drivers?.includes("extended_forecast") || start >= extendedStart,
       evBattery: nonnegative(inputs?.ev_battery_kw ?? row.ev?.battery_kw) ?? 0,
       importLimit: nonnegative(controls?.import_limit_kw),
@@ -201,6 +205,7 @@ function evaluateSchedule(intervals, placements, battery, after = null) {
       let extraGrid = houseGrid;
       let exportUsed = lostExport;
       let surplus = row.headroom * hours;
+      let freeSolar = (row.recoverable ?? 0) * hours;
       let flexibleCharge = battery ? row.flexibleSolarCharge * hours : 0;
       let divertedCharge = 0;
       let discharge = 0;
@@ -217,7 +222,7 @@ function evaluateSchedule(intervals, placements, battery, after = null) {
         const demand = job.power * hours;
         const direct = Math.min(surplus, demand);
         surplus -= direct;
-        const canDivert = job.source === "priority" || (job.reserved && mustRun(job) && ["solar", "battery"].includes(job.source));
+        const canDivert = ["priority", "grid"].includes(job.source) || (job.reserved && mustRun(job) && ["solar", "battery"].includes(job.source));
         const diverted = canDivert ? Math.min(flexibleCharge, demand - direct) : 0;
         flexibleCharge -= diverted;
         divertedCharge += diverted;
@@ -258,10 +263,12 @@ function evaluateSchedule(intervals, placements, battery, after = null) {
         job.divertedSolar += diverted;
         job.battery += stored;
         job.grid += imported;
-        job.cost = addCost(addCost(job.cost, direct, row.sellPrice), imported, row.buyPrice);
+        const freeUsed = Math.min(freeSolar, direct);
+        freeSolar -= freeUsed;
+        job.cost = addCost(addCost(job.cost, direct - freeUsed, row.sellPrice), imported, row.buyPrice);
         solar += direct + diverted;
         extraGrid += imported;
-        exportUsed += direct;
+        exportUsed += direct - freeUsed;
       }
 
       if (divertedCharge > energyTolerance) {
@@ -275,7 +282,9 @@ function evaluateSchedule(intervals, placements, battery, after = null) {
         const room = Math.max(0, (row.chargeLimit - row.charge) * hours + divertedCharge);
         const refill = Math.min(surplus, room, deficit / battery.chargeEfficiency);
         deficit = Math.max(0, deficit - refill * battery.chargeEfficiency);
-        exportUsed += refill;
+        const freeUsed = Math.min(freeSolar, refill);
+        freeSolar -= freeUsed;
+        exportUsed += refill - freeUsed;
       }
 
       protectedDeficit = Math.min(protectedDeficit, deficit);
@@ -537,22 +546,12 @@ function windowMinutes(before, finish) {
 }
 
 function futureSearchWindows(rule, timeZone, now, duration, horizon) {
-  const before = rule.not_before || "00:00";
-  const overnight = clockMinutes(rule.finish_by) < clockMinutes(before);
-  const today = localDateTime(now, timeZone).slice(0, 10);
-  const windows = [];
-  let firstDay = null;
-  for (let offset = overnight ? -1 : 0; offset <= 4; offset++) {
-    const day = shiftDate(today, offset);
-    const opening = parseDeadline(before, timeZone, now, day, true);
-    const closing = parseDeadline(rule.finish_by, timeZone, now, shiftDate(day, overnight ? 1 : 0), true);
-    if (opening === null || closing === null || closing - Math.max(now, opening) < duration) continue;
-    if (firstDay === null) firstDay = offset;
-    if (rule.days !== null && offset - firstDay >= rule.days) break;
-    if (opening >= horizon) break;
-    if (Math.min(closing, horizon) - Math.max(now, opening) >= duration) windows.push([opening, closing]);
-  }
-  return windows;
+  if (!rule.finish_by || ![3, 7, null].includes(rule.days)) return [];
+  const windows = dailyOperatingWindows(rule.not_before, rule.finish_by, timeZone, now, duration, horizon);
+  if (!windows.length || rule.days === null) return windows;
+  const firstDay = localDateTime(windows[0][0], timeZone).slice(0, 10);
+  const endDay = shiftDate(firstDay, rule.days);
+  return windows.filter(([opening]) => localDateTime(opening, timeZone).slice(0, 10) < endDay);
 }
 
 function dailyOperatingWindows(before, finish, timeZone, now, duration, deadline, todayOnly = false) {
@@ -745,6 +744,9 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
         .approved-run[data-status="delayed"] { --run-color: #f0820c; }
         .approved-run:is([data-status="failed"], [data-status="stop_failed"]) { --run-color: #e0341d; }
         .approved-run small { display: block; }
+        .repeat-prediction { grid-column: 1 / -1; border-top: 1px solid var(--planner-line); padding-top: 6px; margin-top: 3px; }
+        .repeat-prediction strong { display: block; }
+        .repeat-prediction small { margin-top: 2px; }
         #status { margin-top: 12px; color: var(--planner-muted); }
         #schedule { border-top: 1px solid var(--planner-line); margin-top: 14px; padding-top: 12px; }
         .schedule-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
@@ -1056,7 +1058,7 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       row.querySelector(".deadline-label").textContent = searching ? "Finish by each day" :
         repeated || job && !job.daily_not_before ? "Finish by" : "Finish by (optional)";
     };
-    row.addEventListener("input", event => {
+    const refreshScheduleFields = event => {
       if (event.target === input("enabled")) {
         row.querySelector(".automation-options").hidden = !input("enabled").checked;
         this._populateAutomations(row);
@@ -1064,7 +1066,9 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       updateScheduleFields();
       clearTimeout(this._editTimer);
       this._editTimer = setTimeout(() => this._render(), 200);
-    });
+    };
+    row.addEventListener("input", refreshScheduleFields);
+    row.addEventListener("change", refreshScheduleFields);
     row.querySelector(".save-favourite").addEventListener("click", () => this._saveFavourite(row, false));
     row.querySelector(".update-favourite").addEventListener("click", () => this._saveFavourite(row, true));
     row.querySelector(".remove").hidden = Boolean(job);
@@ -1862,6 +1866,54 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
       if (admin) {
         item.append(this._runButton("Cancel repeat", "cancel_repeat", entry, "Repeated schedule cancelled.", entry.approval.name));
       }
+      if (this._backend?.supports_repeat_predictions) {
+        const prediction = entry.next_run;
+        const next = document.createElement("div");
+        next.className = "repeat-prediction";
+        const heading = document.createElement("small");
+        heading.textContent = "Next future run";
+        const when = document.createElement("strong");
+        const note = document.createElement("small");
+        if (prediction?.date) {
+          const locale = this._hass.language || undefined;
+          const timeZone = this._hass.config?.time_zone || undefined;
+          const dateFormat = new Intl.DateTimeFormat(locale, { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" });
+          const clock = new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit", timeZone });
+          const today = localDateTime(Date.now(), timeZone).slice(0, 10);
+          const dateLabel = dateFormat.format(Date.parse(prediction.date + "T00:00:00Z"));
+          const relative = prediction.date === shiftDate(today, 1) ? "Tomorrow · " : prediction.date === today ? "Today · " : "";
+          when.textContent = relative + dateLabel;
+          if (prediction.status === "predicted" && prediction.start != null && prediction.end != null) {
+            const start = prediction.start * 1000;
+            const end = prediction.end * 1000;
+            const startDay = localDateTime(start, timeZone).slice(0, 10);
+            const endDay = localDateTime(end, timeZone).slice(0, 10);
+            when.textContent += " · " + clock.format(start) + "–" +
+              (endDay !== startDay ? dateFormat.format(Date.parse(endDay + "T00:00:00Z")) + " " : "") + clock.format(end);
+            heading.textContent = "Next suggested run";
+            note.textContent = "Indicative forecast — re-evaluated before starting.";
+          } else {
+            note.textContent = ({
+              outside_forecast: "Outside available forecast — time not yet determined.",
+              no_forecast: "Waiting for an up-to-date forecast.",
+              partial_forecast: "Forecast does not yet cover enough of the operating window to determine a time.",
+              invalid_window: "The local operating window is too short for this run.",
+              waiting: "No suitable time in the current forecast — re-evaluated as the forecast changes.",
+            })[prediction.status] || "Time not yet determined.";
+          }
+        } else {
+          when.textContent = "Calculating next run…";
+          note.textContent = "Waiting for the scheduler to update.";
+        }
+        next.append(heading, when, note);
+        if (prediction?.warning) {
+          const warning = document.createElement("div");
+          warning.className = "must-run-warning";
+          warning.textContent = "⚠ " + prediction.warning;
+          next.append(warning);
+        }
+        item.append(next);
+      }
       repeatList.append(item);
     }
     const list = this._get("approved-list");
@@ -2009,6 +2061,11 @@ class EmFlexibleLoadSchedulerCard extends HTMLElement {
           const indicative = document.createElement("small");
           indicative.textContent = "Indicative forecast — re-evaluated before starting.";
           detail.append(indicative);
+        }
+        if (row.search) {
+          const searchNote = document.createElement("small");
+          searchNote.textContent = "If this window becomes unsuitable, the scheduler will keep looking within the selected search period.";
+          detail.append(searchNote);
         }
         warningText = preferenceWarning(row, number);
         if (row.not_before) time.title = "Earliest allowed start: " + row.not_before;
