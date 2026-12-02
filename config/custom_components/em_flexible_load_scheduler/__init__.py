@@ -330,6 +330,9 @@ class Scheduler:
         self.favourite_lock = asyncio.Lock()
         self.jobs = {}
         self.repeats = {}
+        self.repeat_predictions = {}
+        self.prediction_worker = None
+        self.prediction_request = 0
         self.listeners = set()
         self.lock = asyncio.Lock()
         self.wake = asyncio.Event()
@@ -367,6 +370,8 @@ class Scheduler:
             if self.timer:
                 self.timer()
             self.worker.cancel()
+            if self.prediction_worker:
+                self.prediction_worker.cancel()
 
         self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, shutdown)
         self.worker = self.hass.async_create_background_task(self.run(), DOMAIN)
@@ -392,6 +397,7 @@ class Scheduler:
             "supports_clear_skipped": True,
             "supports_cancel_running": True,
             "supports_forecast_repeats": True,
+            "supports_repeat_predictions": True,
             "supports_future_day_search": True,
             "supports_72h_forecast": True,
             "supports_favourites": True,
@@ -403,7 +409,8 @@ class Scheduler:
             "max_favourites": MAX_FAVOURITES,
             "favourites": deepcopy(sorted(self.favourites.values(),
                                          key=lambda entry: (entry["name"].casefold(), entry["id"]))),
-            "repeats": sorted(self.repeats.values(), key=lambda entry: entry["created"], reverse=True),
+            "repeats": [dict(entry, next_run=self.repeat_predictions.get(entry["id"]))
+                        for entry in sorted(self.repeats.values(), key=lambda entry: entry["created"], reverse=True)],
             "config": self.config,
         }
 
@@ -1139,7 +1146,101 @@ class Scheduler:
                 self.dispatch(job_id, "start")
         else:
             await self.commit(jobs)
+        self.request_repeat_predictions()
         return min(remaining, default=None)
+
+    def request_repeat_predictions(self):
+        self.prediction_request += 1
+        if not self.repeats and not self.repeat_predictions and self.prediction_worker is None:
+            return
+        if self.prediction_worker is None:
+            self.prediction_worker = self.hass.async_create_background_task(
+                self.refresh_repeat_predictions(), f"{DOMAIN} repeat predictions")
+
+    async def refresh_repeat_predictions(self):
+        try:
+            while True:
+                request = self.prediction_request
+                repeats, jobs = deepcopy(self.repeats), deepcopy(self.jobs)
+                predictions = {}
+                if repeats:
+                    try:
+                        now = time()
+                        intervals, capacity = self.forecast(ceil(now / 60) * 60, now)
+                        predictions = await self.hass.async_add_executor_job(
+                            self.predict_repeats, repeats, jobs, intervals, capacity, now,
+                        )
+                    except Exception:
+                        LOGGER.exception("Could not calculate future repeated load times")
+                if request != self.prediction_request:
+                    continue
+                if repeats != self.repeats or jobs != self.jobs:
+                    continue
+                if predictions != self.repeat_predictions:
+                    self.repeat_predictions = predictions
+                    self.publish_snapshot()
+                return
+        finally:
+            self.prediction_worker = None
+
+    def predict_repeats(self, repeats, jobs, intervals, capacity, now):
+        zone = self.schedule_zone()
+        today = datetime.fromtimestamp(now, zone).date()
+        horizon = min(intervals[-1]["end"], now + MAX_FORECAST_SECONDS) if intervals else now
+        reserved = [window for window in self.approved_windows(jobs) if window["end"] > now]
+        predictions = {}
+        candidates_by_day = {}
+        for entry in repeats.values():
+            item = entry["approval"]
+            rule = item["repeat"]
+            first = max(today, date.fromisoformat(entry["approved_on"]))
+            if entry.get("last_date"):
+                first = max(first, date.fromisoformat(entry["last_date"]) + timedelta(days=1))
+            if entry.get("first_run_date"):
+                first = max(first, date.fromisoformat(entry["first_run_date"]))
+            next_day = next(first + timedelta(days=offset) for offset in range(7)
+                            if (first + timedelta(days=offset)).weekday() in rule["days"])
+            prediction = dict(date=next_day.isoformat(), status="outside_forecast", start=None, end=None)
+            predictions[entry["id"]] = prediction
+            if not intervals:
+                prediction["status"] = "no_forecast"
+                continue
+            last_day = datetime.fromtimestamp(horizon, zone).date()
+            day = next_day
+            while day <= last_day:
+                if day.weekday() in rule["days"]:
+                    opening, closing = daily_window(day, rule, zone)
+                    if opening is None or closing is None or closing - opening < item["duration"]:
+                        if day == next_day:
+                            prediction["status"] = "invalid_window"
+                    elif max(opening, now) + item["duration"] <= min(closing, horizon):
+                        child_id = str(uuid5(UUID(entry["id"]), day.isoformat()))
+                        candidate = dict(item, id=child_id, repeat_id=entry["id"],
+                                         run_date=day.isoformat(), earliest=int(opening),
+                                         deadline=int(min(closing, horizon)))
+                        candidates_by_day.setdefault(day, []).append(candidate)
+                        if day == next_day:
+                            prediction["status"] = "waiting" if closing <= horizon else "partial_forecast"
+                    elif day == next_day and opening < horizon:
+                        prediction["status"] = "partial_forecast"
+                day += timedelta(days=1)
+        efficiencies = self.config["battery_charge_efficiency"], self.config["battery_discharge_efficiency"]
+        for day, candidates in sorted(candidates_by_day.items()):
+            plans = recommend(intervals, candidates, reserved, capacity, *efficiencies, True)
+            for job in candidates:
+                plan = plans.get(job["id"])
+                if not plan:
+                    continue
+                start = plan["start"]
+                end = start + job["duration"]
+                if not plan["verified"] or end > horizon:
+                    continue
+                reserved.append(dict(job, start=start, end=end, reserved=True))
+                prediction = predictions[job["repeat_id"]]
+                if prediction["date"] == job["run_date"]:
+                    prediction.update(status="predicted", start=start, end=end,
+                                      indicative=True, warning=plan.get("warning", ""))
+        return predictions
 
     def dispatch(self, job_id, phase):
         if phase == "start":
