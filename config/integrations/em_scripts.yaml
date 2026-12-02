@@ -1761,6 +1761,18 @@ script:
                   entity_id: number.goodwe_eco_mode_power
                 data:
                   value: "{{ power_percentage }}"
+              - if:
+                  - condition: template
+                    value_template: >
+                      {{ is_state('input_select.inverter_brand', 'goodwe_int')
+                         and is_state('input_select.inverter_ems_mode', 'Self-Consumption mode')
+                         and is_state('input_select.inverter_charge_discharge_mode', 'Stop')
+                         and (power_value | int) > 100 }}
+                then:
+                  - delay: "00:00:01"
+                  - action: script.set_inverter_charge_discharge_mode
+                    data:
+                      option: "Stop"
           - conditions:
               - condition: template
                 value_template: "{{ is_state('input_select.inverter_brand', 'foxess') }}"
