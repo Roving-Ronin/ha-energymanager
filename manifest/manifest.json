@@ -296,6 +296,12 @@
       "backup_current": true,
       "new_in_version": "2.1.0"
     },
+    "www/cards/em-upcoming-loads-card.js": {
+      "action": "replace",
+      "description": "Load Scheduler Card",
+      "backup_current": true,
+      "new_in_version": "2.1.0"
+    },
     "www/cards/em-solar-performance-card.js": {
       "action": "replace",
       "description": "Solar Performance Card",
@@ -774,7 +780,12 @@
     "url": "/local/cards/em-flexible-load-scheduler-card.js",
     "action": "module",
     "new_in_version": "2.1.0"
-    }, 
+    },
+    {
+    "url": "/local/cards/em-upcoming-loads-card.js",
+    "action": "module",
+    "new_in_version": "2.1.0"
+    },
     {
     "url": "/local/cards/em-solar-performance-card.js",
     "action": "module",
