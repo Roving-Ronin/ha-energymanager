@@ -2251,6 +2251,16 @@
     em_column: 0
     em_order: 20
     em_hidden: true   
+- type: custom:em-upcoming-loads-card
+  title: Load Scheduler
+  scheduler_path: /energy-scheduler/0
+  view_layout:
+    em_id: em-load-scheduler
+    em_name: Load Scheduler
+    em_width: 12
+    em_column: 0
+    em_order: 21
+    em_hidden: true  
 - type: entities
   title: System Information
   entities:
