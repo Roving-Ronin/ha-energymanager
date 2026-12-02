@@ -24,6 +24,7 @@
   * Solar Performance
   * BOM Rain Radar
   * Power Boost
+  * Load Scheduler
 * Marketplace Config-template-card, used for Energy Consumption Card on dashboard
 * Support for custom Marketplace repositories
 * Two new entities to track system purchase cost
