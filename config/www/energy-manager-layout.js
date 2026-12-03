@@ -1,4 +1,4 @@
-/* Energy Manager Layout Manager v9.2.0 — per-device columns */
+/* Energy Manager Layout Manager v9.3.0 — per-device columns and card positions */
 (() => {
   const TAG = 'energy-manager-layout';
   if (customElements.get(TAG)) return;
@@ -67,12 +67,11 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
   const DEFAULT_DEVICE_COLUMNS={tablet:2,mobile:1};
   const validDeviceColumns=v=>v!==null&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===2&&validColumns(v.tablet)&&validColumns(v.mobile);
   const deviceColumns=(v,fallback)=>validDeviceColumns(v)?{tablet:v.tablet,mobile:v.mobile}:{tablet:fallback,mobile:fallback};
+  const validDeviceLayouts=v=>v!==null&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).every(d=>['tablet','mobile'].includes(d)&&v[d]!==null&&typeof v[d]==='object'&&!Array.isArray(v[d])&&Object.keys(v[d]).length<=500&&Object.entries(v[d]).every(([id,p])=>id.length>0&&id.length<=120&&p!==null&&typeof p==='object'&&!Array.isArray(p)&&Object.keys(p).length===2&&Number.isInteger(p.col)&&p.col>=0&&p.col<MAX_COLUMNS&&Number.isInteger(p.order)&&p.order>=0&&p.order<=1000));
   const el=(tag,cls='',value)=>{const node=document.createElement(tag);if(cls)node.className=cls;if(value!==undefined)node.textContent=value;return node;};
   const button=(label,fn)=>{const node=el('button','',label);node.type='button';node.addEventListener('click',fn);return node;};
   class Layout extends HTMLElement {
-    constructor(){super();this._config=null;this._configs=[];this._elements=new Map();this._profilesReady=false;this._fetching=false;this._scrollFrame=null;this._lovelace=null;this._layout={};this._hass=null;this._rev=0;this._editing=false;this._picker=false;this._catalogueOpen=false;this._pickerDevice='desktop';this._pickerSearch='';this._busy=false;this._dirty=false;this._error='';this._generation=0;this._eligibility='';this._visibleEligibility='';this._drag=null;this._profiles=[{id:'primary',name:'Overview',cards:{}}];this._activeProfile='primary';this._profileBusy=false;this._histories=new Map();this._historyLimit=40;this._device=this._deviceClass();this._onViewportChange=()=>{const next=this._deviceClass();if(next!==this._device){this._device=next;this._render();}};}
-    // The catalogue is configuration only. HA's native view must have cards: [].
-    // Otherwise hui-view creates and updates every card before this layout sees it.
+    constructor(){super();this._config=null;this._configs=[];this._elements=new Map();this._profilesReady=false;this._fetching=false;this._scrollFrame=null;this._lovelace=null;this._layout={};this._hass=null;this._rev=0;this._editing=false;this._picker=false;this._catalogueOpen=false;this._pickerDevice='desktop';this._pickerSearch='';this._busy=false;this._dirty=false;this._error='';this._generation=0;this._eligibility='';this._visibleEligibility='';this._drag=null;this._profiles=[{id:'primary',name:'Overview',cards:{}}];this._activeProfile='primary';this._profileBusy=false;this._histories=new Map();this._historyLimit=40;this._device=this._deviceClass();this._onViewportChange=()=>{const next=this._deviceClass();if(next!==this._device){this._device=next;this._drag=null;this._render();}};}
     setConfig(config){
       if(!Array.isArray(config.em_card_catalogue)|| (config.cards?.length||0)!==0)
         throw new Error('Energy Manager requires em_card_catalogue and an empty native cards list. Update the dashboard YAML and layout module together.');
@@ -83,8 +82,6 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
       this._histories.clear();
       this._render();this._ensureProfiles();
     }
-    // Native custom-view interface. The native array is intentionally empty;
-    // never hand our privately owned cards back to hui-view.
     set cards(cards){
       if(cards?.length)console.error('Energy Manager: unexpected native cards; check dashboard YAML.');
     }
@@ -99,16 +96,10 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
       }
       if(!this.isConnected||!this._config||!value)return;
       const signature=this._eligibilitySignature();
-      // Store the signature before rendering. The previous implementation never
-      // updated _eligibility, so virtually every hass update rebuilt the layout.
       if(signature!==this._eligibility||userChanged){
         this._eligibility=signature;
-        // An off-tab conditional change must not disconnect/reconnect the
-        // current tab's cards. Only rebuild if displayed content or the open
-        // show/hide picker is actually affected.
         if(userChanged||(this._profilesReady&&this._visibleEligibilitySignature()!==this._visibleEligibility))this._render();
       }
-      // Only private, currently mounted wrappers receive state updates.
       for(const card of this._elements.values()){
         if(card.isConnected&&card.hass!==value)card.hass=value;
       }
@@ -147,7 +138,8 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
     _viewDevice(){return this._picker?this._pickerDevice:this._device;}
     _columnCount(device=this._viewDevice()){return device==='desktop'?this._baseColumnCount():this._deviceColumns()[device]??this._baseColumnCount();}
     _columnIds(){return Array.from({length:this._columnCount()},(_,i)=>i);}
-    _canArrange(){return this._columnCount()===this._baseColumnCount();}
+    _canArrange(){return this._device!=='mobile';}
+    _deviceLayouts(){return this._activeTab()?.device_layouts||{};}
     _setColumnCount(n,device='desktop'){
       const tab=this._activeTab();if(!tab)return;
       tab.device_columns=this._deviceColumns();
@@ -156,7 +148,6 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
     _changeColumns(n,device='desktop'){
       if(this._profileBusy||!DEVICES.includes(device)||!validColumns(n)||n===this._columnCount(device))return;
       const old=this._columnCount(device),before=this._snapshot();
-      // Only changing the shared desktop arrangement can move saved cards.
       if(device==='desktop'&&n<old){
         const cards={...structuredClone(this._layout),...this._payload()};
         const selected=this._selectedIds(this._profiles.find(t=>t.id===this._activeProfile));
@@ -245,6 +236,10 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
       for(const tab of tabs){
         if(!validColumns(tab.columns))tab.columns=DEFAULT_COLUMNS;
         tab.device_columns=deviceColumns(tab.device_columns,tab.columns);
+        if(!validDeviceLayouts(tab.device_layouts))tab.device_layouts={};
+        for(const positions of Object.values(tab.device_layouts))for(const [oldId,target] of aliases){
+          if(Object.hasOwn(positions,oldId)){if(!Object.hasOwn(positions,target))positions[target]=positions[oldId];delete positions[oldId];}
+        }
         if(Array.isArray(tab.selected))tab.selected=[...new Set(tab.selected.map(id=>aliases.get(id)||id))];
         for(const [oldId,target] of aliases){if(Object.prototype.hasOwnProperty.call(tab.cards||{},oldId)){
           if(!Object.prototype.hasOwnProperty.call(tab.cards,target))tab.cards[target]=tab.cards[oldId];
@@ -259,14 +254,18 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
       const items=this._eligibleItems().map(i=>({i,state:this._state(i)}))
         .filter(({state})=>includeHidden||!this._deviceHidden(state));
       items.sort((a,b)=>a.state.col-b.state.col||a.state.order-b.state.order||a.i-b.i);
-      if(count<=base)return items.filter(({state})=>state.col%count===col).map(({i})=>i);
-      return items.filter((_,position)=>position%count===col).map(({i})=>i);
+      const device=this._viewDevice(),positions=device==='desktop'?{}:(this._deviceLayouts()[device]||{});
+      const projected=items.map((item,index)=>{
+        const id=this._meta(item.i).id,p=Object.hasOwn(positions,id)?positions[id]:null;
+        return {...item,col:p?p.col%count:(count<=base?item.state.col%count:index%count),custom:!!p,order:p?p.order:index,sourceCol:p?p.col:0};
+      });
+      return projected.filter(item=>item.col===col).sort((a,b)=>Number(b.custom)-Number(a.custom)||a.sourceCol-b.sourceCol||a.order-b.order||a.i-b.i).map(item=>item.i);
     }
     _history(){
       if(!this._histories.has(this._activeProfile))this._histories.set(this._activeProfile,{undo:[],redo:[]});
       return this._histories.get(this._activeProfile);
     }
-    _snapshot(){return JSON.stringify({columns:this._baseColumnCount(),device_columns:this._deviceColumns(),cards:this._layout});}
+    _snapshot(){return JSON.stringify({columns:this._baseColumnCount(),device_columns:this._deviceColumns(),device_layouts:this._deviceLayouts(),cards:this._layout});}
     _record(before){
       const after=this._snapshot();
       if(after===before)return false;
@@ -284,7 +283,7 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
       if(!from.length)return;
       to.push(this._snapshot());
       if(to.length>this._historyLimit)to.shift();
-      const snapshot=JSON.parse(from.pop());this._setColumnCount(snapshot.columns);this._activeTab().device_columns=deviceColumns(snapshot.device_columns,snapshot.columns);this._layout=snapshot.cards;
+      const snapshot=JSON.parse(from.pop());this._setColumnCount(snapshot.columns);this._activeTab().device_columns=deviceColumns(snapshot.device_columns,snapshot.columns);this._activeTab().device_layouts=snapshot.device_layouts||{};this._layout=snapshot.cards;
       this._render();
       this._save();
     }
@@ -371,16 +370,16 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
         const history=this._history();
         const undo=button('↶ Undo',()=>this._travel('undo'));undo.disabled=!history.undo.length||this._profileBusy;actions.append(undo);
         const redo=button('↷ Redo',()=>this._travel('redo'));redo.disabled=!history.redo.length||this._profileBusy;actions.append(redo);
-        actions.append(button('↺ Reset defaults',()=>{if(this._profileBusy)return;if(confirm('Restore desktop/tablet/mobile columns to 3/2/1 and the default arrangement and visibility of all optional cards?')){const before=this._snapshot();this._setColumnCount(DEFAULT_COLUMNS);this._activeTab().device_columns={...DEFAULT_DEVICE_COLUMNS};this._layout={};if(this._record(before)){this._render();this._save();}}}));
+        actions.append(button('↺ Reset defaults',()=>{if(this._profileBusy)return;if(confirm('Restore desktop/tablet/mobile columns to 3/2/1 and the default arrangement and visibility of all optional cards?')){const before=this._snapshot();this._setColumnCount(DEFAULT_COLUMNS);this._activeTab().device_columns={...DEFAULT_DEVICE_COLUMNS};this._activeTab().device_layouts={};this._layout={};if(this._record(before)){this._render();this._save();}}}));
         actions.append(button('⟳ Reload saved',()=>{if(this._busy||this._profileBusy)return;this._dirty=false;this._histories.delete(this._activeProfile);this._fetch();}));
       }
       if(this._picker){
         const panel=el('div','em-picker');panel.append(el('strong','','Show / hide'));
-        panel.append(el('p','em-hint','Tick a card to show it on this tab for the selected device. The dashboard below previews that device’s selected cards; its column count follows the selected device setting for this tab. Closing Show / hide restores your actual device view.'));
+        panel.append(el('p','em-hint','Tick a card to show it on this tab for the selected device. The dashboard below previews that device’s selected cards; its column count follows the selected device setting for this tab. In Customise mode, drag cards to arrange the selected device independently. Closing Show / hide restores your actual device view.'));
         const controls=el('div','em-picker-toolbar'),tabs=el('div','em-device-tabs');
         const currentDevice=this._pickerDevice;
         for(const device of ['desktop','tablet','mobile']){
-          const tab=button(device.charAt(0).toUpperCase()+device.slice(1),()=>{this._pickerDevice=device;this._render();});
+          const tab=button(device.charAt(0).toUpperCase()+device.slice(1),()=>{this._pickerDevice=device;this._drag=null;this._render();});
           tab.setAttribute('aria-pressed',String(device===currentDevice));
           tabs.append(tab);
         }
@@ -427,15 +426,14 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
         const fixed=this._fixed(col);
         if(fixed.length){const noticeArea=el('div','em-column-notices');column.append(noticeArea);for(const i of fixed){const tile=el('div','em-row'),slot=el('div','em-card');slot.style.gridColumn=`span ${this._defaultWidth(i)}`;this._mountCard(i,slot);tile.append(slot);noticeArea.append(tile);}}
         const items=this._ordered(col);let row=[],used=0;
-        const flush=()=>{if(!row.length)return;const rowEl=el('div','em-row');rowEl.dataset.column=String(col);rowEl.dataset.before=String(row[0]);for(const idx of row){const state=this._state(idx),m=this._meta(idx),tile=el('div','em-tile');tile.style.gridColumn=`span ${state.width}`;tile.dataset.id=m.id;const head=el('div','em-edithead'),grip=el('span','em-grip','⠿');grip.title=state.locked?'Unlock this card to move it':canArrange?'Drag this card':'Arrange cards in the shared desktop layout';grip.draggable=canArrange&&!state.locked;if(state.locked||!canArrange)grip.classList.add('em-locked');head.append(grip,el('span','em-title',m.name));if(this._editing){const lock=button(state.locked?'🔒 Locked':'🔓 Lock',()=>this._update(idx,{locked:!this._state(idx).locked,lock_device:this._state(idx).locked?null:this._viewDevice()}));lock.title=state.locked?'Allow this card to be moved or resized':'Prevent moving and resizing this card';if(state.locked)lock.classList.add('em-locked-button');head.append(lock);}if(!m.required&&!(state.locked&&state.lock_device===this._viewDevice()))head.append(button('Hide',()=>this._hideOnCurrentDevice(idx)));const body=el('div','em-card');this._mountCard(idx,body);const companion=this._companion(idx);if(this._eligible(idx)&&companion>=0)this._mountCard(companion,body);tile.append(head,body);
+        const flush=()=>{if(!row.length)return;const rowEl=el('div','em-row');rowEl.dataset.column=String(col);rowEl.dataset.before=String(row[0]);for(const idx of row){const state=this._state(idx),m=this._meta(idx),tile=el('div','em-tile');tile.style.gridColumn=`span ${state.width}`;tile.dataset.id=m.id;const head=el('div','em-edithead'),grip=el('span','em-grip','⠿');grip.title=state.locked?'Unlock this card to move it':canArrange?'Drag this card':'Customise to move this card';grip.draggable=canArrange&&!state.locked;if(state.locked||!canArrange)grip.classList.add('em-locked');head.append(grip,el('span','em-title',m.name));if(this._editing){const lock=button(state.locked?'🔒 Locked':'🔓 Lock',()=>this._update(idx,{locked:!this._state(idx).locked,lock_device:this._state(idx).locked?null:this._viewDevice()}));lock.title=state.locked?'Allow this card to be moved or resized':'Prevent moving and resizing this card';if(state.locked)lock.classList.add('em-locked-button');head.append(lock);}if(!m.required&&!(state.locked&&state.lock_device===this._viewDevice()))head.append(button('Hide',()=>this._hideOnCurrentDevice(idx)));const body=el('div','em-card');this._mountCard(idx,body);const companion=this._companion(idx);if(this._eligible(idx)&&companion>=0)this._mountCard(companion,body);tile.append(head,body);
           if(this._editing&&!state.locked){const handle=el('div','em-width-handle');handle.title='Drag horizontally to change width';handle.setAttribute('role','separator');handle.setAttribute('aria-label',`Resize ${m.name} horizontally`);tile.append(handle);this._wireResize(handle,tile,idx,col);}
           rowEl.append(tile);
           if(canArrange&&!state.locked){grip.addEventListener('dragstart',event=>{this._drag=idx;tile.classList.add('em-dragging');event.dataTransfer.effectAllowed='move';event.dataTransfer.setData('text/plain',m.id);});grip.addEventListener('dragend',()=>{tile.classList.remove('em-dragging');this._drag=null;});}
         }column.append(rowEl);if(canArrange)this._wireDrop(rowEl,col,row[0]);row=[];used=0;};
         for(const i of items){const w=this._state(i).width;if(used+w>12)flush();row.push(i);used+=w;if(used>=12)flush();}flush();if(canArrange){const bottom=el('div','em-drop-end','Drop here to place at bottom of column');column.append(bottom);this._wireDrop(bottom,col,null);}}
-      if(this._editing)root.append(el('p','em-hint',canArrange?'Drag ⠿ to move cards; drag the right-edge handle to resize widths. Lock a card to protect its position and width; unlock it to edit. Undo and Redo apply to this profile only (up to 40 steps). Heights follow content.':'Cards are automatically redistributed for this device. To move cards, use the desktop view (including Desktop in Show / hide). Width and lock changes apply to the shared layout.'));
+      if(this._editing)root.append(el('p','em-hint',`Drag ⠿ to arrange ${this._viewDevice()} cards. Tablet and mobile positions are saved independently; desktop remains the default for unarranged devices. Widths and locks are shared. Undo and Redo apply to this tab (up to 40 steps).`));
       this._restoreScroll(scroll);
-      // Restore again after HA has laid out the reinserted card elements.
       this._scrollFrame=requestAnimationFrame(()=>{this._scrollFrame=null;if(this.isConnected)this._restoreScroll(scroll);});
     }
     _wireResize(handle,tile,i,col){
@@ -474,7 +472,26 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
       });
     }
     _wireDrop(target,col,before){target.addEventListener('dragover',event=>{if(this._drag===null||this._state(this._drag).locked)return;event.preventDefault();event.dataTransfer.dropEffect='move';target.classList.add('em-target');});target.addEventListener('dragleave',()=>target.classList.remove('em-target'));target.addEventListener('drop',event=>{event.preventDefault();target.classList.remove('em-target');const i=this._drag;this._drag=null;if(i===null||i===before||this._state(i).locked)return;this._move(i,col,before);});}
-    _move(i,col,before){if(!this._canArrange()||this._profileBusy||!this._columnIds().includes(col)||this._state(i).locked)return;const snapshot=this._snapshot();const all=this._columnIds().map(c=>this._ordered(c,true));for(const arr of all){const at=arr.indexOf(i);if(at!==-1)arr.splice(at,1);}const dest=all[col];const pos=before===null?dest.length:dest.indexOf(before);dest.splice(pos<0?dest.length:pos,0,i);for(let c=0;c<this._columnCount();c++){const previous=this._ordered(c,true).filter(idx=>this._state(idx).locked);for(const lockedIdx of previous){if(all[c].indexOf(lockedIdx)!==this._ordered(c,true).indexOf(lockedIdx))return;}}for(let c=0;c<this._columnCount();c++)all[c].forEach((index,order)=>{const m=this._meta(index);this._layout[m.id]={...this._state(index),col:c,order};});if(this._record(snapshot)){this._render();this._save();}}
+    _move(i,col,before){
+      if(!this._editing||!this._canArrange()||this._profileBusy||!this._columnIds().includes(col)||this._state(i).locked)return;
+      const device=this._viewDevice(),desktop=device==='desktop',snapshot=this._snapshot();
+      const previous=this._columnIds().map(c=>this._ordered(c,desktop));
+      if(!previous.some(arr=>arr.includes(i)))return;
+      const all=previous.map(arr=>arr.filter(index=>index!==i));
+      const dest=all[col],pos=before===null?dest.length:dest.indexOf(before);
+      dest.splice(pos<0?dest.length:pos,0,i);
+      for(let c=0;c<all.length;c++)for(const locked of previous[c].filter(idx=>this._state(idx).locked)){
+        if(all[c].indexOf(locked)!==previous[c].indexOf(locked))return;
+      }
+      if(desktop){
+        all.forEach((arr,c)=>arr.forEach((index,order)=>{const m=this._meta(index);this._layout[m.id]={...this._state(index),col:c,order};}));
+      }else{
+        const layouts=this._deviceLayouts(),positions=Object.assign(Object.create(null),layouts[device]||{});
+        all.forEach((arr,c)=>arr.forEach((index,order)=>{positions[this._meta(index).id]={col:c,order};}));
+        this._activeTab().device_layouts={...layouts,[device]:positions};
+      }
+      if(this._record(snapshot)){this._render();this._save();}
+    }
     _hideOnCurrentDevice(i){const st=this._state(i),device=this._viewDevice();if(st.locked&&st.lock_device===device)return;const hiddenDevices=st.hidden?DEVICES.filter(d=>d!==device):[...st.hidden_devices];if(!hiddenDevices.includes(device))hiddenDevices.push(device);this._update(i,{hidden:false,hidden_devices:hiddenDevices},device);}
     _update(i,update,visibilityDevice=this._viewDevice()){if(this._profileBusy||this._state(i).locked&&('width' in update||'col' in update||'order' in update))return;if(this._state(i).locked&&this._state(i).lock_device===visibilityDevice&&('hidden' in update||'hidden_devices' in update))return;const snapshot=this._snapshot();const m=this._meta(i);const next={...this._state(i),...update};if(update.locked===true){const current=visibilityDevice;const all=['desktop','tablet','mobile'];next.hidden_devices=next.hidden?all.filter(d=>d!==current):[...next.hidden_devices];next.hidden=false;next.hidden_devices=next.hidden_devices.filter(d=>d!==current);}if(next.locked&&next.lock_device){next.hidden_devices=next.hidden_devices.filter(d=>d!==next.lock_device);}
       this._layout[m.id]=next;if(this._record(snapshot)){this._render();this._save();}}
@@ -543,7 +560,7 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
     _exportLayout(){
       if(this._busy||this._profileBusy){this._error='Finish saving the layout before exporting.';this._render();return;}
       const name=this._profiles.find(p=>p.id===this._activeProfile)?.name||'Overview';
-      const data={format:'energy-manager-layout-profile',version:1,name,columns:this._baseColumnCount(),device_columns:this._deviceColumns(),cards:this._payload()};
+      const data={format:'energy-manager-layout-profile',version:1,name,columns:this._baseColumnCount(),device_columns:this._deviceColumns(),device_layouts:this._deviceLayouts(),cards:this._payload()};
       const blob=new Blob([JSON.stringify(data,null,2)+'\n'],{type:'application/json'});
       const url=URL.createObjectURL(blob);
       const link=el('a');
@@ -555,7 +572,7 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
     async _importLayout(file){
       if(this._busy||this._profileBusy){this._error='Finish saving the current layout before importing.';this._render();return;}
       try{
-        if(file.size>150000)throw new Error('File is too large (150 KB maximum).');
+        if(file.size>300000)throw new Error('File is too large (300 KB maximum).');
         const data=JSON.parse(await file.text());
         if(!data||Array.isArray(data)||typeof data!=='object'||data.format!=='energy-manager-layout-profile'||data.version!==1||!data.cards||Array.isArray(data.cards)||typeof data.cards!=='object')
           throw new Error('Not a supported Energy Manager layout export (format version 1).');
@@ -563,6 +580,8 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
         if(!validColumns(columns))throw new Error('Invalid column count (must be 1–8).');
         if(data.device_columns!==undefined&&!validDeviceColumns(data.device_columns))throw new Error('Invalid tablet/mobile column count (must be 1–8).');
         const device_columns=deviceColumns(data.device_columns,columns);
+        if(data.device_layouts!==undefined&&!validDeviceLayouts(data.device_layouts))throw new Error('Invalid device card positions.');
+        const device_layouts=data.device_layouts||{};
         if(Object.keys(data.cards).length>500)throw new Error('Too many cards in layout file.');
         const known=new Map(this._configs.map((_,i)=>[this._meta(i).id,this._meta(i)]));
         const cards={};let ignored=0;
@@ -586,7 +605,8 @@ energy-manager-layout .em-hint{font-size:12px;opacity:.75;margin-top:9px}
         if(this._profiles.length>=8)throw new Error('Maximum of eight tabs reached.');
         const id='tab-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10);
         const previous=structuredClone(this._profiles),oldId=this._activeProfile;
-        this._profiles.push({id,name,columns,device_columns,cards,selected:Object.keys(cards)});
+        for(const positions of Object.values(device_layouts))for(const id of Object.keys(positions))if(!Object.hasOwn(cards,id))delete positions[id];
+        this._profiles.push({id,name,columns,device_columns,device_layouts,cards,selected:Object.keys(cards)});
         this._activeProfile=id;this._layout=structuredClone(cards);this._render();
         try{await this._save();}
         catch(error){
