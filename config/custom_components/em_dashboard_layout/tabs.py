@@ -13,6 +13,7 @@ from homeassistant.components import websocket_api
 MAX_TABS = 8
 DEFAULT_COLUMNS = 3
 MAX_COLUMNS = 8
+DEFAULT_DEVICE_COLUMNS = {"tablet": 2, "mobile": 1}
 MAX_BYTES = 300_000
 
 
@@ -26,8 +27,10 @@ def default_tabs(root: Path | None = None) -> list[dict]:
                 raise ValueError("Invalid bundled v1 layout")
             inverter_cards = payload["cards"]
     return [
-        {"id": "primary", "name": "Overview", "columns": DEFAULT_COLUMNS, "cards": {}},
-        {"id": "inverter", "name": "Inverter", "columns": DEFAULT_COLUMNS, "cards": inverter_cards, "selected": None},
+        {"id": "primary", "name": "Overview", "columns": DEFAULT_COLUMNS,
+         "device_columns": DEFAULT_DEVICE_COLUMNS.copy(), "cards": {}},
+        {"id": "inverter", "name": "Inverter", "columns": DEFAULT_COLUMNS,
+         "device_columns": DEFAULT_DEVICE_COLUMNS.copy(), "cards": inverter_cards, "selected": None},
     ]
 
 
@@ -79,6 +82,12 @@ def validate_tabs(tabs: object, *, migration: bool = False) -> list[dict]:
         columns = tab.get("columns", DEFAULT_COLUMNS)
         if type(columns) is not int or not 1 <= columns <= MAX_COLUMNS:
             raise ValueError("Invalid column count (must be 1–8)")
+        device_columns = tab.get("device_columns", {"tablet": columns, "mobile": columns})
+        if (not isinstance(device_columns, dict) or
+                set(device_columns) != {"tablet", "mobile"} or
+                any(type(n) is not int or not 1 <= n <= MAX_COLUMNS
+                    for n in device_columns.values())):
+            raise ValueError("Invalid tablet/mobile column count (must be 1–8)")
         for card in cards.values():
             if "col" in card:
                 col = card["col"]
@@ -93,7 +102,7 @@ def validate_tabs(tabs: object, *, migration: bool = False) -> list[dict]:
             selected = list(dict.fromkeys(selected))
         ids.add(tid)
         result.append({"id": tid, "name": name.strip(), "columns": columns, "cards": cards,
-                       "selected": selected})
+                       "selected": selected, "device_columns": device_columns.copy()})
     if "primary" not in ids:
         raise ValueError("Primary tab must be retained")
     return result
