@@ -14,7 +14,7 @@ MAX_TABS = 8
 DEFAULT_COLUMNS = 3
 MAX_COLUMNS = 8
 DEFAULT_DEVICE_COLUMNS = {"tablet": 2, "mobile": 1}
-MAX_BYTES = 300_000
+MAX_BYTES = 600_000
 
 
 def default_tabs(root: Path | None = None) -> list[dict]:
@@ -88,6 +88,20 @@ def validate_tabs(tabs: object, *, migration: bool = False) -> list[dict]:
                 any(type(n) is not int or not 1 <= n <= MAX_COLUMNS
                     for n in device_columns.values())):
             raise ValueError("Invalid tablet/mobile column count (must be 1–8)")
+        device_layouts = tab.get("device_layouts", {})
+        if not isinstance(device_layouts, dict) or not set(device_layouts) <= {"tablet", "mobile"}:
+            raise ValueError("Invalid device layout")
+        for positions in device_layouts.values():
+            if not isinstance(positions, dict) or len(positions) > 500:
+                raise ValueError("Invalid device card collection")
+            for card_id, position in positions.items():
+                if (not isinstance(card_id, str) or not 1 <= len(card_id) <= 120 or
+                        not isinstance(position, dict) or set(position) != {"col", "order"} or
+                        type(position["col"]) is not int or not 0 <= position["col"] < MAX_COLUMNS or
+                        type(position["order"]) is not int or not 0 <= position["order"] <= 1000):
+                    raise ValueError("Invalid device card position")
+        # Retain positions outside the current device column count so increasing
+        # the count again can restore the original arrangement.
         for card in cards.values():
             if "col" in card:
                 col = card["col"]
@@ -102,7 +116,8 @@ def validate_tabs(tabs: object, *, migration: bool = False) -> list[dict]:
             selected = list(dict.fromkeys(selected))
         ids.add(tid)
         result.append({"id": tid, "name": name.strip(), "columns": columns, "cards": cards,
-                       "selected": selected, "device_columns": device_columns.copy()})
+                       "selected": selected, "device_columns": device_columns.copy(),
+                       "device_layouts": device_layouts})
     if "primary" not in ids:
         raise ValueError("Primary tab must be retained")
     return result
