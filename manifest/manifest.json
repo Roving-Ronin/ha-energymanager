@@ -1,6 +1,6 @@
 {
-  "version": "2.1.0",
-  "changelog": "FoxESS support. Updated PV Dashboard framework. Various fixes.<br>Will include forced reboot!",
+  "version": "2.1.1",
+  "changelog": "FoxESS support. Updated PV Dashboard framework. BOM Fix.<br>Will include forced reboot!",
   "restart_required": true,
   "generated_at": "2026-10-27T18:00:00Z",
   "files": {
@@ -265,6 +265,12 @@
       "description": "Energy Flow Javascript",
       "backup_current": true,
       "new_in_version": "2.0.0"
+    },
+    "www/cards/apexcharts-card.js": {
+      "action": "replace",
+      "description": "ApexCharts Card v2.2.4",
+      "backup_current": false,
+      "new_in_version": "2.1.0"
     },
     "www/cards/em-battery-bar-card.js": {
       "action": "replace",
@@ -722,7 +728,7 @@
   },
   "lovelace_resources": [
     {
-    "url": "/local/energy-flow-card.js?v=16",
+    "url": "/local/energy-flow-card.js",
     "type": "module",
     "new_in_version": "2.0.0"
     },
@@ -755,6 +761,11 @@
     "url": "/local/energy-manager-layout.js",
     "type": "module",
     "new_in_version": "2.0.0"
+    },
+    {
+    "url": "/local/cards/apexcharts-card.js",
+    "type": "module",
+    "new_in_version": "2.1.0"
     },
     {
     "url": "/local/cards/em-battery-bar-card.js",
@@ -939,7 +950,7 @@
       "repository": "bremor/bureau_of_meteorology",
       "type": "integration",
       "action": "install",
-      "version": "latest"
+      "version": "v2.0.0-alpha.1"
     },
     {
       "repository": "zachowj/hass-node-red",
@@ -968,8 +979,8 @@
     {
       "repository": "RomRider/apexcharts-card",
       "type": "plugin",
-      "action": "install",
-      "version": "latest"
+      "action": "remove",
+      "local_path": "www/community/apexcharts-card"
     },
     {
       "repository": "Roving-Ronin/EMS-Events-Card",

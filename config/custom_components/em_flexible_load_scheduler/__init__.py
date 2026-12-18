@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# License: https://polyformproject.org/licenses/noncommercial/1.0.0
+
 """Approve and execute one-off Energy Manager loads in Home Assistant."""
 
 import asyncio
@@ -37,8 +40,10 @@ START_GRACE = 59
 MAX_FORECAST_SECONDS = 72 * 3600
 MAX_ACTIVE = 12
 MAX_FAVOURITES = 20
-HISTORY = 24
+HISTORY = 10
 MANUAL_SKIP = "Today's run was skipped manually."
+MUST_RUN_FORECAST_INFO = ("Must run — the preferred energy source may not fully support this workload. "
+                          "Additional battery or grid energy may be required.")
 
 UPCOMING_DEFAULTS = dict.fromkeys((
     "running", "upcoming", "predictions", "delayed", "warnings", "power", "source",
@@ -131,7 +136,6 @@ def read_clock(value):
 def local_timestamp(day, value, zone):
     minutes = read_clock(value)
     naive = datetime.combine(day, clock_time(minutes // 60, minutes % 60))
-    # The round trip detects a local time skipped by a daylight-saving change.
     stamp = naive.replace(tzinfo=zone).timestamp()
     return stamp if datetime.fromtimestamp(stamp, zone).replace(tzinfo=None) == naive else None
 
@@ -180,7 +184,7 @@ async def async_setup(hass, config):
     scheduler = Scheduler(hass, config[DOMAIN])
     await scheduler.restore()
     hass.data[DOMAIN] = scheduler
-    for command in (ws_subscribe, ws_approve, ws_cancel, ws_cancel_repeat, ws_retry_stop, ws_unskip, ws_clear_cancelled, ws_clear_completed, ws_clear_skipped, ws_edit, ws_edit_preview,
+    for command in (ws_subscribe, ws_approve, ws_cancel, ws_cancel_repeat, ws_retry_stop, ws_unskip, ws_clear_cancelled, ws_clear_completed, ws_clear_skipped, ws_edit, ws_edit_preview, ws_edit_repeat,
                     ws_save_favourite, ws_update_favourite, ws_delete_favourite,
                     ws_upcoming_get, ws_upcoming_save, ws_upcoming_subscribe):
         websocket_api.async_register_command(hass, command)
@@ -333,6 +337,19 @@ async def ws_edit_preview(hass, connection, msg):
 
 
 @websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/edit_repeat",
+    vol.Required("job"): APPROVAL,
+    vol.Required("original"): APPROVAL,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+@handle_scheduler_errors
+async def ws_edit_repeat(hass, connection, msg):
+    await hass.data[DOMAIN].edit_repeat(msg["job"], msg["original"])
+    connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command({
     vol.Required("type"): f"{DOMAIN}/save_favourite",
     vol.Required("name"): FAVOURITE_NAME,
     vol.Required("settings"): FAVOURITE_SETTINGS,
@@ -480,6 +497,7 @@ class Scheduler:
             "automation_exclusions": AUTOMATION_EXCLUSIONS,
             "supports_edit": True,
             "supports_edit_preview": True,
+            "supports_edit_repeat": True,
             "supports_clear_completed": True,
             "supports_clear_skipped": True,
             "supports_cancel_running": True,
@@ -513,7 +531,7 @@ class Scheduler:
             del jobs[job["id"]]
         saved = {"jobs": list(jobs.values()), "repeats": list(repeats.values())}
         await self.store.async_save(saved)
-        # Home Assistant's Store logs some write errors instead of raising them.
+
         if await self.store.async_load() != saved:
             raise SchedulerStorageError("Could not verify the saved load schedule. Please try again.")
         self.jobs = jobs
@@ -1061,6 +1079,39 @@ class Scheduler:
             await self.commit(jobs)
             return removed
 
+    async def edit_repeat(self, item, original):
+        """Update a recurring rule without changing any materialized occurrence."""
+        async with self.lock:
+            entry = self.repeats.get(item["id"])
+            if entry is None:
+                raise SchedulerValidationError("This repeated schedule is no longer active.")
+            if entry["approval"] != original:
+                raise SchedulerValidationError("This repeated schedule changed. Cancel the edit and open it again.")
+            if "repeat" not in item or any(key in item for key in (
+                    "search", "start", "deadline", "earliest", "not_before", "daily_not_before", "daily_finish_by")):
+                raise SchedulerValidationError("Choose a valid repeated schedule.")
+            self.validate_load(item)
+            now = time()
+
+            validated = {}
+            self.add_repeat(validated, item, now)
+            if item == entry["approval"]:
+                return
+            today = datetime.fromtimestamp(now, self.schedule_zone()).date().isoformat()
+            repeats = deepcopy(self.repeats)
+            replacement = repeats[item["id"]]
+            replacement["approval"] = deepcopy(item)
+
+            replacement["last_date"] = max(today, entry.get("last_date") or today)
+            replacement.pop("first_run_notice", None)
+            replacement.pop("first_run_date", None)
+            await self.commit(deepcopy(self.jobs), repeats)
+
+            self.repeat_predictions.pop(item["id"], None)
+            self.publish_snapshot()
+            self.request_repeat_predictions()
+            self.wake.set()
+
     async def cancel_repeat(self, repeat_id):
         async with self.lock:
             if repeat_id not in self.repeats:
@@ -1120,7 +1171,7 @@ class Scheduler:
             latest = deadline - duration if deadline is not None else None
             valid = latest is not None and earliest is not None and earliest <= latest
             entry["last_date"] = day_key
-            # Approving after today's latest start takes effect on the next selected day.
+
             if valid and day_key == entry["approved_on"] and latest < entry["created"]:
                 continue
 
@@ -1317,16 +1368,67 @@ class Scheduler:
             for job in candidates:
                 plan = plans.get(job["id"])
                 if not plan:
-                    continue
+                    if not must_run(job):
+                        continue
+                
+                    latest = job["deadline"] - job["duration"]
+                    earliest = max(now, job["earliest"])
+                
+                    fallback_starts = {latest, ceil(earliest / 60) * 60}
+                
+                    for other in reserved:
+                        fallback_starts.update((
+                            other["start"] - job["duration"],
+                            other["end"],
+                        ))
+                
+                    for fallback in sorted(fallback_starts, reverse=True):
+                        if not earliest <= fallback <= latest:
+                            continue
+                
+                        window = dict(
+                            job,
+                            start=fallback,
+                            end=fallback + job["duration"],
+                        )
+                
+                        if overlaps(window, reserved):
+                            continue
+                
+                        assessment = assess_must_window(
+                            intervals, window, reserved, capacity,
+                            *efficiencies,
+                        )
+                
+                        plan = {
+                            "start": fallback,
+                            "verified": False,
+                            "indicative": True,
+                            "warning": (
+                                "Must run — the preferred energy source may not fully support this workload. "
+                                "Additional battery or grid energy may be required."
+                            ),
+                        }
+                        break
+                
+                    if not plan:
+                        continue
                 start = plan["start"]
                 end = start + job["duration"]
-                if not plan["verified"] or end > horizon:
+                if not must_run(job) and (
+                    not plan["verified"] or end > horizon
+                ):
                     continue
                 reserved.append(dict(job, start=start, end=end, reserved=True))
                 prediction = predictions[job["repeat_id"]]
                 if prediction["date"] == job["run_date"]:
-                    prediction.update(status="predicted", start=start, end=end,
-                                      indicative=True, warning=plan.get("warning", ""))
+                    prediction.update(
+                        status="predicted" if plan["verified"] else "provisional",
+                        start=start,
+                        end=end,
+                        indicative=True,
+                        warning=plan.get("warning", ""),
+                    )
         return predictions
 
     def dispatch(self, job_id, phase):
@@ -1379,9 +1481,17 @@ class Scheduler:
         efficiencies = self.config["battery_charge_efficiency"], self.config["battery_discharge_efficiency"]
 
         async def assess(job, start, reserved, rows=intervals, battery=capacity):
-            return await self.hass.async_add_executor_job(
-                assess_must_window, rows, dict(job, start=start), reserved, battery, *efficiencies,
+            window = dict(job, start=start, end=start + job["duration"])
+            if start < job.get("earliest", start) or not self.daily_window_allows(job, start, 10):
+                return {"blocked": True, "warning": "The start is outside the permitted operating window."}
+            if overlaps(window, reserved):
+                return {"blocked": True, "warning": "Another scheduled run uses the same automation at this time."}
+            assessment = await self.hass.async_add_executor_job(
+                assess_must_window, rows, window, reserved, battery, *efficiencies,
             )
+            if assessment["blocked"] and assessment["warning"] == BLOCKED_WARNING:
+                return {"blocked": False, "verified": False, "warning": MUST_RUN_FORECAST_INFO}
+            return assessment
 
         def set_must_failure(job, note, warning=""):
             job.update(status="failed", note=note, source_warning=warning)
@@ -1422,8 +1532,7 @@ class Scheduler:
             elif must_run(job):
                 assessment = await assess(job, now, others)
                 if assessment["blocked"]:
-                    set_must_failure(job, "Could not start the fixed Must run without violating known constraints.",
-                                     assessment["warning"])
+                    set_must_failure(job, assessment["warning"])
                     continue
                 job["source_warning"] = assessment["warning"]
             self.mark_start(job, now, dispatch, "Starting at the approved fixed time.")
@@ -1443,8 +1552,7 @@ class Scheduler:
                 continue
             assessment = await assess(job, now, reserved)
             if assessment["blocked"]:
-                set_must_failure(job, "Could not start Must run by the deadline without violating known constraints.",
-                                 assessment["warning"])
+                set_must_failure(job, assessment["warning"])
                 continue
             job["source_warning"] = assessment["warning"]
             self.mark_start(job, now, dispatch, "Must run: latest start reached.")
@@ -1454,13 +1562,14 @@ class Scheduler:
                       and job["start"] is not None and job.get("earliest", now) <= now
                       and 0 <= now - job["start"] <= START_GRACE
                       and self.daily_window_allows(job, now, 10)
-                      and (not intervals or intervals[0]["begin"] > job["start"])),
+                      and (not intervals or intervals[0]["begin"] > job["start"]
+                           or job.get("note") == "Must run: provisional start; re-evaluated as the forecast changes.")),
                      key=lambda job: (job["start"], job["id"]))
         for job in due:
             assessment = await assess(job, now, reserved)
             if not assessment["blocked"]:
                 job["source_warning"] = assessment["warning"]
-                self.mark_start(job, now, dispatch, "Must run: approved start reached; forecast coverage incomplete.")
+                self.mark_start(job, now, dispatch, "Must run: scheduled start reached.")
                 reserved.append(self.reservation(job))
 
         unplanned = [job for job in unplanned if job["status"] in PENDING]
@@ -1484,7 +1593,8 @@ class Scheduler:
                 else:
                     job["earliest"], job["deadline"] = selected
                     latest = job["deadline"] - job["duration"]
-            if start is not None and not self.daily_window_allows(job, start):
+            if start is not None and (not self.daily_window_allows(job, start) or overlaps(
+                    dict(job, start=start, end=start + job["duration"]), reserved)):
                 start = None
             if start is not None and job.get("earliest", start) <= start <= now and self.daily_window_allows(job, now, 10):
                 window = dict(job, start=now, end=now + job["duration"])
@@ -1509,8 +1619,18 @@ class Scheduler:
                 remaining.append(start if start is not None else max(now, latest) + 1)
             elif now >= latest:
                 if must_run(job):
-                    set_must_failure(job, "Could not start Must run by the deadline without violating known constraints.",
-                                     BLOCKED_WARNING)
+                    if now - latest > START_GRACE:
+                        set_must_failure(job, "Home Assistant missed the latest start time.")
+                    elif job.get("earliest", now) > now or not self.daily_window_allows(job, now, 10):
+                        set_must_failure(job, "The permitted operating window has ended or cannot fit this run.")
+                    else:
+                        assessment = await assess(job, now, reserved)
+                        if assessment["blocked"]:
+                            set_must_failure(job, assessment["warning"])
+                        else:
+                            job["source_warning"] = assessment["warning"]
+                            self.mark_start(job, now, dispatch, "Must run: latest start reached.")
+                            reserved.append(self.reservation(job))
                 else:
                     job.update(status="skipped", note="No suitable window was available by the deadline.")
             elif start is not None:
@@ -1526,18 +1646,20 @@ class Scheduler:
                 remaining.append(start)
             elif must_run(job):
                 fallback = None
-                if not intervals:
-                    candidates = {latest}
-                    for other in reserved:
-                        candidates.update((other["start"] - job["duration"], other["end"]))
-                    for candidate in sorted(candidates, reverse=True):
-                        if max(now, job.get("earliest", now)) <= candidate <= latest and candidate > now and self.daily_window_allows(job, candidate) and not overlaps(
-                                dict(job, start=candidate, end=candidate + job["duration"]), reserved):
-                            fallback = candidate
-                            break
-                job.update(start=fallback, status="delayed",
-                           note="Waiting for an updated forecast; Must run will be re-evaluated before the deadline.",
-                           source_warning=UNVERIFIED_WARNING if fallback is not None else BLOCKED_WARNING)
+                candidates = {latest}
+                for other in reserved:
+                    candidates.update((other["start"] - job["duration"], other["end"]))
+                for candidate in sorted(candidates, reverse=True):
+                    if max(now, job.get("earliest", now)) <= candidate <= latest and candidate > now and self.daily_window_allows(job, candidate) and not overlaps(
+                            dict(job, start=candidate, end=candidate + job["duration"]), reserved):
+                        fallback = candidate
+                        break
+                job.update(start=fallback, status="scheduled" if fallback is not None else "delayed",
+                           note="Must run: provisional start; re-evaluated as the forecast changes." if fallback is not None
+                           else "Waiting for another scheduled run using the same automation to finish.",
+                           source_warning=MUST_RUN_FORECAST_INFO if fallback is not None else "")
+                if fallback is not None:
+                    reserved.append(dict(job, end=fallback + job["duration"], reserved=True))
                 remaining.append(fallback if fallback is not None else latest)
             else:
                 job.update(start=None, status="delayed", note="Waiting for a suitable window.")
