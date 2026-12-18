@@ -518,6 +518,7 @@
     em_name: Events Card Mini
     em_column: 0
     em_order: 15
+    em_hidden: true
 - type: markdown
   entity_id:
   - sensor.energy_manager_plan
